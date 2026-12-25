@@ -1,0 +1,41 @@
+# golangci-lint v2 配置，运行：bun run lint:go（即 go tool -modfile=tools/go.mod golangci-lint run）
+version: '2'
+
+linters:
+  # standard：errcheck、govet、ineffassign、staticcheck、unused
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint # 用 errors.Is/As 比较与断言错误
+    - gocritic
+    - misspell
+    - nilerr
+    - revive
+    - unconvert
+    - unparam
+    - usestdlibvars
+  settings:
+    revive:
+      rules:
+        # 导出标识符须有注释（本项目用中文注释）
+        - name: exported
+          arguments: [disableStutteringCheck]
+        - name: package-comments
+        - name: var-naming
+        - name: indent-error-flow
+        - name: error-strings
+        - name: unused-parameter
+  exclusions:
+    generated: lax
+    presets:
+      - std-error-handling
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      # 本模块的导入单独成组
+      local-prefixes:
+        - my-app

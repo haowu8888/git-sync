@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- 应用图标源文件，修改后运行 bun run icon 生成 resources/icon.png。
+       macOS 图标网格：1024 画布，主体 824×824，四周留 100。
+       原画 icon-clay.png 由 scripts/gen-logo.sh 生成；放大到 906 并让文件夹居中 -->
+  <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+  <image href="icon-clay.png" x="59" y="41" width="906" height="906" clip-path="url(#tile)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="3"/>
+</svg>

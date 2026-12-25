@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "skills": {
+    "coss": {
+      "source": "cosscom/ui",
+      "sourceType": "github",
+      "skillPath": "apps/ui/skills/coss/SKILL.md",
+      "computedHash": "e5de516b02283ef840af256bdbda72c4dc78d5012e8c3414b5355519fa7a15c1"
+    }
+  }
+}

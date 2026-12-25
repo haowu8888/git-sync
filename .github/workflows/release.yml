@@ -1,0 +1,167 @@
+# 为各平台构建 gitsync 并发布 GitHub release。
+#
+# 以下两种情况会触发发布：
+#  1. pull request 合并到 main。版本号取自 Cargo.toml。
+#     如果该版本的标签（v<version>）已存在，则什么都不做，
+#     因此要发布新版本，需要在 PR 中提升 Cargo.toml 的版本号。
+#     标签由工作流自动创建在合并提交上。
+#  2. 手动推送版本标签：git tag v0.1.0 && git push origin v0.1.0
+#     标签必须与 Cargo.toml 中的版本一致。
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  # 决定是否发布、构建哪个提交以及使用哪个标签。
+  prepare:
+    # 已关闭但未合并的 pull request 会被跳过。
+    if: github.event_name == 'push' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.check.outputs.release }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 对于已合并的 PR，构建的正是合并后落在 main 上的那个提交。
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+
+      - name: Read the version and check the tag
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="v$version"
+          sha=$(git rev-parse HEAD)
+          release=true
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            if [ "$tag" != "$GITHUB_REF_NAME" ]; then
+              echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+              exit 1
+            fi
+          elif gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1; then
+            echo "Tag $tag already exists, so there is nothing to release."
+            echo "Bump the version in Cargo.toml to release this change."
+            release=false
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "version=$version tag=$tag sha=$sha release=$release"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true'
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux：静态链接（musl）的程序，可在任何发行版上运行。
+          # rust-lld 负责链接，无需目标平台的 C 工具链；
+          # clang 负责为目标平台编译 ring 的 C 代码（gitsync 传输的 TLS）。
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, linker: rust-lld, cc: clang }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, linker: rust-lld, cc: clang }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Install the Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.linker }}" ]; then
+            var="CARGO_TARGET_$(echo '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')_LINKER"
+            export "$var=${{ matrix.linker }}"
+          fi
+          if [ -n "${{ matrix.cc }}" ]; then
+            export "CC_$(echo '${{ matrix.target }}' | tr '-' '_')=${{ matrix.cc }}"
+          fi
+          cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Check it runs
+        if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: target/${{ matrix.target }}/release/gitsync --version
+
+      - name: Package
+        shell: bash
+        run: |
+          name="gitsync-${{ needs.prepare.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          cd dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "../target/${{ matrix.target }}/release/gitsync.exe" "$name/"
+            7z a -tzip "$name.zip" "$name" > /dev/null
+          else
+            cp "../target/${{ matrix.target }}/release/gitsync" "$name/"
+            tar -czf "$name.tar.gz" "$name"
+          fi
+          rm -r "$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      # 取出 CHANGELOG.md 中该版本的章节（没有则为空）。
+      - name: Release notes from CHANGELOG.md
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          touch CHANGELOG.md
+          awk -v h="## $TAG" '$0 == h {on=1; next} /^## / {on=0} on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        # 先放 CHANGELOG 章节，再放 GitHub 生成的已合并 PR 列表。
+        # 标签尚不存在时（合并 PR 的情况），--target 会在该提交上创建它；
+        # 如果是推送标签触发的，标签已经存在。
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$SHA" \
+            --title "gitsync $TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --generate-notes

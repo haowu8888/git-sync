@@ -1,0 +1,30 @@
+//! gitsync：让一个 git 仓库在多台机器之间保持同步。见 DESIGN.md。
+
+pub mod access;
+pub mod address;
+pub mod allow;
+pub mod apply;
+pub mod config;
+pub mod connect;
+pub mod control;
+pub mod daemon;
+pub mod discovery;
+pub mod fetch;
+pub mod folders;
+pub mod git;
+pub mod identity;
+pub mod lock;
+pub mod log_file;
+pub mod overview;
+pub mod pair;
+pub mod repos;
+pub mod serve;
+pub mod service;
+pub mod snapshot;
+pub mod status;
+pub mod text;
+pub mod tls;
+pub mod trust;
+pub mod ui;
+pub mod update;
+pub mod watch;

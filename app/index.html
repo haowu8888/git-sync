@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>%APP_NAME%</title>
+    <script>
+      // 首帧前按缓存的设置切换 .dark 与主题色，避免闪色；之后由 src/stores/settings.ts 接管。
+      // 缓存由 zustand persist 写入，格式为 { state: { settings }, version }。
+      {
+        let s = {}
+        try {
+          s = JSON.parse(localStorage.getItem('settings') ?? '{}').state?.settings ?? {}
+        } catch {}
+        const root = document.documentElement
+        const dark = s.theme === 'dark' || (s.theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
+        root.classList.toggle('dark', dark)
+        if (s.accent) root.dataset.accent = s.accent
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root" class="isolate"></div>
+    <script type="module" src="./src/main.tsx"></script>
+  </body>
+</html>

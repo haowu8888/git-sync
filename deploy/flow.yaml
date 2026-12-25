@@ -1,0 +1,135 @@
+# GitSync：在 Linux 构建节点交叉编译 Windows 版 CLI（gitsync.exe）+ 桌面应用（安装包 + 便携 zip）
+# → Ed25519 签名 → 产物包 + 上传 Cloudreve 网盘 /builds/gitsync（只留最新一版，带公开分享链接）
+name: gitsync
+concurrency:
+  group: gitsync-release
+retention:
+  runs: 30
+stages:
+  - name: 构建
+    jobs:
+      - name: windows
+        image: golang:1.27.3
+        timeout: 40m
+        env:
+          # 请改成你自己的 GitHub 仓库地址
+          REPO: https://github.com/haowu8888/git-sync.git
+          BRANCH: main
+          GOPROXY: https://goproxy.cn,direct
+          GOFLAGS: -buildvcs=false
+          BUN_VERSION: 1.3.10
+          BUN_CONFIG_REGISTRY: https://registry.npmmirror.com
+          RUSTUP_DIST_SERVER: https://rsproxy.cn
+          RUSTUP_UPDATE_ROOT: https://rsproxy.cn/rustup
+        steps:
+          - name: 拉取代码
+            run: |
+              WANT="${FLOW_GIT_COMMIT:-}"
+              if [ -z "$WANT" ]; then
+                for i in 1 2 3; do
+                  WANT="$(timeout 30 git ls-remote "$REPO" "refs/heads/$BRANCH" 2>/dev/null | cut -f1)" && [ -n "$WANT" ] && break
+                  sleep 3
+                done
+              fi
+              if [ -z "$WANT" ]; then
+                A="$(timeout 30 git ls-remote "https://ghfast.top/$REPO" "refs/heads/$BRANCH" 2>/dev/null | cut -f1)" || true
+                B="$(timeout 30 git ls-remote "https://gh-proxy.com/$REPO" "refs/heads/$BRANCH" 2>/dev/null | cut -f1)" || true
+                if [ -n "$A" ] && [ "$A" = "$B" ]; then
+                  WANT="$A"
+                else
+                  echo "无法从 GitHub 获取 $BRANCH 的提交号"; exit 1
+                fi
+              fi
+              echo "目标提交 $WANT"
+              git init -q src
+              for url in "https://ghfast.top/$REPO" "https://gh-proxy.com/$REPO" "$REPO"; do
+                if timeout 300 git -C src -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch -q --depth 1 "$url" "$WANT" 2>/dev/null \
+                  || timeout 300 git -C src -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch -q --depth 1 "$url" "$BRANCH"; then
+                  [ "$(git -C src rev-parse FETCH_HEAD)" = "$WANT" ] && { echo "已从 ${url%%/https*} 拉取"; break; }
+                  echo "$url 返回的提交与 GitHub 不一致，跳过"
+                fi
+                [ "$url" = "$REPO" ] && { echo "拉取代码失败"; exit 1; }
+              done
+              git -C src reset -q --hard "$WANT"
+              git -C src log -1 --format='%h %s (%an, %ad)' --date=iso
+          - name: 安装系统工具
+            # mingw-w64 用于交叉编译 Rust Windows 版，nsis/zip 用于桌面应用打包
+            kind: install-packages
+            with:
+              packages: gcc-mingw-w64-x86-64 nsis zip
+              mirror: aliyun
+          - name: 安装 Bun 与 Rust
+            run: |
+              BUN_DIR="$FLOW_TOOLS/bun-$BUN_VERSION"
+              if [ ! -x "$BUN_DIR/bun" ]; then
+                mkdir -p "$BUN_DIR"
+                curl -fsSL --retry 3 "$BUN_CONFIG_REGISTRY/@oven/bun-linux-x64/-/bun-linux-x64-$BUN_VERSION.tgz" \
+                  | tar -xz -C "$BUN_DIR" --strip-components=2 package/bin/bun
+              fi
+              echo "$BUN_DIR" >> "$FLOW_PATH"
+
+              export RUSTUP_HOME="$FLOW_TOOLS/rustup"
+              export CARGO_HOME="$FLOW_TOOLS/cargo"
+              if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
+                curl -fsSL --retry 3 https://rsproxy.cn/rustup-init.sh | sh -s -- -y --no-modify-path --default-toolchain stable
+              fi
+              "$CARGO_HOME/bin/rustup" target add x86_64-pc-windows-gnu
+              echo "$CARGO_HOME/bin" >> "$FLOW_PATH"
+
+              "$BUN_DIR/bun" --version
+              "$CARGO_HOME/bin/cargo" --version
+              go version
+          - name: 构建 CLI
+            run: |
+              export RUSTUP_HOME="$FLOW_TOOLS/rustup"
+              export CARGO_HOME="$FLOW_TOOLS/cargo"
+              cd src
+              # CLI 版本号：0.8.<运行号>（高于上游 0.7.x，也可按需改 Cargo.toml 主次版本）
+              CLI_VERSION="0.8.$FLOW_RUN_NUMBER"
+              echo "CLI 版本 $CLI_VERSION"
+              GITSYNC_VERSION="$CLI_VERSION" \
+                CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+                CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
+                AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar \
+                cargo build --release --locked --target x86_64-pc-windows-gnu
+              mkdir -p release
+              cp target/x86_64-pc-windows-gnu/release/gitsync.exe "release/gitsync-$CLI_VERSION-windows-x64.exe"
+              echo "CLI_VERSION=$CLI_VERSION" >> "$FLOW_OUTPUT"
+          - name: 安装桌面端依赖
+            run: cd src/app && bun install --frozen-lockfile
+          - name: 构建桌面应用
+            run: |
+              cd src/app
+              # 应用版本 = app.config.ts 的主次版本 + 运行号（0.2.0 → 0.2.<运行号>）
+              BASE="$(sed -nE "s/^\s*version:\s*'([^']+)'.*/\1/p" app.config.ts)"
+              APP_VERSION="${BASE%.*}.$FLOW_RUN_NUMBER"
+              sed -i -E "s/^(\s*version:\s*')[^']+/\1$APP_VERSION/" app.config.ts
+              echo "桌面应用版本 $APP_VERSION（运行 #$FLOW_RUN_NUMBER，提交 $(git rev-parse --short HEAD)）"
+              bun run typecheck
+              CGO_ENABLED=0 go test -count=1 ./...
+              GOOS=windows GOARCH=amd64 go vet ./...
+              bun run build -- -platform windows/amd64
+              cd build/windows-amd64
+              zip -q "../../../release/GitSync-$APP_VERSION-portable.zip" GitSync.exe icon.png
+              cp gitsync-setup-*.exe ../../../release/
+              ls -l ../../../release
+              echo "APP_VERSION=$APP_VERSION" >> "$FLOW_OUTPUT"
+          - name: 签名
+            run: |
+              # 用流水线密钥 GITSYNC_SIGN_KEY（Ed25519）给每个发布文件签名，旁边生成 .sig 一起上传。
+              (cd src/deploy/sign && go run . ../../release/*)
+              ls -l src/release
+          - name: 产物包
+            kind: artifact-upload
+            with:
+              name: gitsync
+              paths: src/release/*
+              version: ${FLOW_RUN_NUMBER}
+          - name: 上传网盘
+            kind: cloudreve-upload
+            connection: cloudreve
+            with:
+              source: src/release/*
+              target: /builds/gitsync
+              clean: "true"
+              share: "true"

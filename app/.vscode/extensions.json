@@ -1,0 +1,8 @@
+{
+  // 推荐插件：ESLint、Tailwind CSS IntelliSense、Go
+  "recommendations": [
+    "dbaeumer.vscode-eslint",
+    "bradlc.vscode-tailwindcss",
+    "golang.go"
+  ]
+}

@@ -1,0 +1,4 @@
+[run]
+# 用 bun 自带的 shell 运行 package.json 中的脚本。由 PM2 等 Node 程序启动的终端带有
+# NODE_CHANNEL_FD，bun 启动系统的 bash 时会因此报 EBADF。
+shell = "bun"

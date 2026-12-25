@@ -1,0 +1,247 @@
+//! 已配对的机器之间互相启动、停止同步目录（DESIGN.md §9）。后台服务监听一个固定端口，
+//! 每个连接是一行请求 `gitsync/1 <操作> <repo id> <接收方的目录> <发送方的目录>`
+//! （以制表符分隔），以 `ok <目录>` 或 `error <原因>` 应答。
+//!
+//! 对方只能操作已建立对应关系的目录。建立对应关系时，指定的目录必须是同一个仓库
+//! （第一个提交相同），因此对方不能借此读取本机上它不知道的仓库。
+
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::io::Write;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use tracing::info;
+
+use crate::allow::Allowed;
+use crate::connect::dial;
+use crate::discovery::repo_id;
+use crate::folders::{folder_path, Folder, Folders, Link};
+use crate::git::Git;
+use crate::identity::Identity;
+use crate::serve::{accept, listen, Gate, PROTOCOL};
+use crate::service::Service;
+use crate::text::error_text;
+use crate::trust::TrustList;
+
+/// 后台服务监听的端口。
+pub const PORT: u16 = 7432;
+/// 请求中有两个路径。
+const MAX_LINE: usize = 16 * 1024;
+/// 对方可能要先移除旧版服务，在 Windows 上需要几秒。
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// 建立对应关系并开始同步。
+    Link,
+    /// 取消对应关系。
+    Unlink,
+    Start,
+    Stop,
+}
+
+impl Action {
+    const ALL: [Self; 4] = [Self::Link, Self::Unlink, Self::Start, Self::Stop];
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Unlink => "unlink",
+            Self::Start => "start",
+            Self::Stop => "stop",
+        }
+    }
+}
+
+/// 测试在一台机器上运行多个后台服务，用环境变量区分它们的端口。
+fn port(var: &str) -> u16 {
+    env::var(var)
+        .ok()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(PORT)
+}
+
+/// 请 `machine` 对它的目录 `theirs` 执行 `action`；`ours` 是本机对应的目录。
+/// 返回对方确认的目录。
+pub fn request(
+    machine: &str,
+    action: Action,
+    repo: &str,
+    theirs: &str,
+    ours: &str,
+) -> Result<String> {
+    if [theirs, ours]
+        .iter()
+        .any(|p| p.contains(['\t', '\n', '\r']))
+    {
+        bail!("目录名中不能有制表符或换行");
+    }
+    let trusted = TrustList::load()?;
+    let Some(peer) = trusted.peers.iter().find(|p| p.machine == machine) else {
+        bail!("未配对：{machine}（gitsync list 查看已配对的机器）");
+    };
+    let Some(host) = &peer.host else {
+        bail!("未设置 {machine} 的 IP（gitsync address {machine} <IP>）");
+    };
+    let port = port("GITSYNC_PEER_CONTROL_PORT");
+    let addr = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
+        _ => format!("{host}:{port}"),
+    };
+    let line = format!("{PROTOCOL}\t{}\t{repo}\t{theirs}\t{ours}\n", action.word());
+    let (.., answer) = dial(machine, &addr, &line, MAX_LINE, ANSWER_TIMEOUT)?;
+    match answer.split_once(' ') {
+        Some(("ok", path)) => Ok(path.to_string()),
+        Some(("error", reason)) => bail!("{machine}：{reason}"),
+        _ => bail!("{machine}（{addr}）返回了无法识别的内容"),
+    }
+}
+
+/// 开始监听并在后台处理请求，返回端口号。
+pub fn start() -> Result<u16> {
+    let identity = Identity::load_or_create()?;
+    let (listeners, port) = listen(port("GITSYNC_CONTROL_PORT"))?;
+    let gate = Gate::default();
+    accept(listeners, move |sock| answer(&gate, &identity, sock));
+    Ok(port)
+}
+
+fn answer(gate: &Gate, identity: &Identity, sock: std::net::TcpStream) -> Result<()> {
+    let Some(mut visitor) = gate.admit(sock, identity, MAX_LINE)? else {
+        return Ok(());
+    };
+    let answer = match visitor.refused {
+        Some(reason) => format!("error {reason}\n"),
+        None => match handle(&visitor.line, &visitor.machine) {
+            Ok(path) => format!("ok {path}\n"),
+            Err(err) => format!("error {}\n", error_text(&err).replace('\n', " ")),
+        },
+    };
+    let mut stream = rustls::Stream::new(&mut visitor.conn, &mut visitor.sock);
+    stream.write_all(answer.as_bytes())?;
+    stream.flush()?;
+    visitor.conn.send_close_notify();
+    let _ = visitor.conn.complete_io(&mut visitor.sock);
+    Ok(())
+}
+
+/// 执行 `machine` 发来的请求，返回本机的目录。
+fn handle(line: &str, machine: &str) -> Result<String> {
+    let parts: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
+    let [PROTOCOL, word, repo, ours, theirs] = parts[..] else {
+        bail!("两台机器的 gitsync 版本不同，请都更新");
+    };
+    let Some(action) = Action::ALL.into_iter().find(|a| a.word() == word) else {
+        bail!("两台机器的 gitsync 版本不同，请都更新");
+    };
+    if !Allowed::load()?.remote_control {
+        bail!("对方禁止远程启停（remote_control = false）");
+    }
+
+    if action == Action::Link {
+        let dir = expand(ours);
+        if !dir.is_absolute() {
+            bail!("请填写对方的完整路径：{ours}");
+        }
+        if !dir.is_dir() {
+            bail!("对方没有目录 {ours}，请先在对方克隆仓库");
+        }
+        let git = Git::new(&dir);
+        if repo_id(&git)?.as_deref() != Some(repo) {
+            bail!("两边不是同一个仓库，请从同一处克隆");
+        }
+        let path = folder_path(&git)?;
+        Service::remove_legacy(&git)?;
+        Folders::update(|folders| {
+            let folder = folders.entry(&path);
+            folder.set_link(machine, theirs);
+            folder.enabled = true;
+        })?;
+        info!("{machine} 把 {path} 与它的 {theirs} 建立了对应关系，开始同步");
+        return Ok(path);
+    }
+
+    let folders = Folders::load()?;
+    if folders
+        .get(ours)
+        .and_then(|folder| folder.link(machine))
+        .is_none()
+    {
+        bail!("对方目录未关联，请重新运行 gitsync link");
+    }
+    if action == Action::Start {
+        Service::remove_legacy(&Git::new(ours))?;
+    }
+    Folders::update(|folders| {
+        // 本机可能刚刚移除了它，或取消了关联。
+        let folder = folders.get_mut(ours);
+        let Some(folder) = folder.filter(|folder| folder.link(machine).is_some()) else {
+            return;
+        };
+        match action {
+            Action::Unlink => folder.unlink(machine),
+            _ => folder.enabled = action == Action::Start,
+        }
+    })?;
+    match action {
+        Action::Start => info!("{machine} 启动了 {ours} 的同步"),
+        Action::Stop => info!("{machine} 停止了 {ours} 的同步"),
+        _ => info!("{machine} 取消了 {ours} 的对应关系"),
+    }
+    Ok(ours.to_string())
+}
+
+/// 把开头的 `~` 换成用户目录。
+fn expand(path: &str) -> PathBuf {
+    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    match (path.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            Path::new(&home).join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
+/// 已发出的请求：机器名，以及从哪里得到结果。
+pub type Asked = (String, Receiver<Result<String>>);
+
+/// 请各个目录对应的机器启动、停止或移除对应关系，立即返回；结果与 `folders` 一一对应。
+/// 各台机器同时进行，但每台同时只有几个请求：对方会丢弃过多的连接（serve::MAX_CONNECTIONS）。
+pub fn request_all(action: Action, folders: &[&Folder]) -> Vec<Vec<Asked>> {
+    const AT_ONCE: usize = 3;
+    let mut queues: HashMap<String, VecDeque<_>> = HashMap::new();
+    let mut ask = |folder: &Folder, link: &Link| {
+        let (tx, rx) = mpsc::channel();
+        let job = (link.path.clone(), folder.path.clone(), tx);
+        queues
+            .entry(link.machine.clone())
+            .or_default()
+            .push_back(job);
+        (link.machine.clone(), rx)
+    };
+    let asked = folders
+        .iter()
+        .map(|folder| folder.links.iter().map(|link| ask(folder, link)).collect())
+        .collect();
+    for (machine, queue) in queues {
+        let threads = queue.len().min(AT_ONCE);
+        let work = Arc::new((machine, Mutex::new(queue)));
+        for _ in 0..threads {
+            let work = work.clone();
+            std::thread::spawn(move || {
+                let (machine, queue) = &*work;
+                let next = || queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+                while let Some((theirs, ours, tx)) = next() {
+                    // 只有建立对应关系时对方才检查仓库标识，这里不用提供。
+                    let _ = tx.send(request(machine, action, "", &theirs, &ours));
+                }
+            });
+        }
+    }
+    asked
+}
