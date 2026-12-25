@@ -74,6 +74,12 @@ stages:
                 curl -fsSL --retry 3 https://rsproxy.cn/rustup-init.sh | sh -s -- -y --no-modify-path --default-toolchain stable
               fi
               "$CARGO_HOME/bin/rustup" target add x86_64-pc-windows-gnu
+              cat > "$CARGO_HOME/config.toml" <<'EOF'
+              [source.crates-io]
+              replace-with = "rsproxy-sparse"
+              [source.rsproxy-sparse]
+              registry = "sparse+https://rsproxy.cn/index/"
+              EOF
               echo "$CARGO_HOME/bin" >> "$FLOW_PATH"
 
               "$BUN_DIR/bun" --version

@@ -32,10 +32,10 @@ import (
 )
 
 // Flow 流水线把最新构建的 gitsync CLI、安装包与便携 zip 上传到 Cloudreve /builds/gitsync，
-// 首次运行流水线拿到公开分享码后填入 updateShare（也支持环境变量 GITSYNC_UPDATE_SHARE / GITSYNC_UPDATE_SERVER 覆盖）。
+// 支持环境变量 GITSYNC_UPDATE_SHARE / GITSYNC_UPDATE_SERVER 覆盖。
 var (
 	updateServer = "https://cloudreve.haowu.fun"
-	updateShare  = ""
+	updateShare  = "BWS7"
 
 	setupName    = regexp.MustCompile(`(?i)^gitsync-setup-(\d+(?:\.\d+)*)-amd64\.exe$`)
 	portableName = regexp.MustCompile(`(?i)^gitsync-(\d+(?:\.\d+)*)-portable\.zip$`)

@@ -31,9 +31,9 @@ pub const VERSION: &str = match option_env!("GITSYNC_VERSION") {
 };
 
 /// Cloudreve v4 服务地址和公开分享码（由 Flow 流水线上传到 `/builds/gitsync`）。
-/// 首次运行 Flow 流水线生成分享链接后，把分享码填到 `UPDATE_SHARE`（也支持环境变量覆盖）。
+/// 支持环境变量 `GITSYNC_UPDATE_SERVER` / `GITSYNC_UPDATE_SHARE` 覆盖。
 const UPDATE_SERVER: &str = "https://cloudreve.haowu.fun";
-const UPDATE_SHARE: &str = "";
+const UPDATE_SHARE: &str = "BWS7";
 
 /// Ed25519 公钥（Base64），对应流水线密钥 `GITSYNC_SIGN_KEY`（私钥另保存在 `%USERPROFILE%\.gitsync-signing`）。
 const PUBLIC_KEY: &str = "t+LqE5Y8e11cgjjUUGyMI2oFy5zjgBaZKgZsto/nVpw=";
