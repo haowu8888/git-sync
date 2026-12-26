@@ -19,10 +19,11 @@ import type { ThemeMode } from '@/lib/appearance'
 import { inMyGo } from '@/lib/env'
 import { fromNow } from '@/lib/time'
 import { cn } from '@/lib/utils'
-import { Startup, System } from '@/mygo'
+import { Startup, System, Transfer } from '@/mygo'
 import type { SystemInfo } from '@/mygo'
 import { useSettingsStore } from '@/stores/settings'
 import type { Settings } from '@/stores/settings'
+import { useTransferStore } from '@/stores/transfer'
 import { useUpdatesStore } from '@/stores/updates'
 
 import { appConfig } from '../../../app.config.ts'
@@ -195,6 +196,80 @@ export function CheckUpdatesControl() {
             : `更新到 ${state.latest}`}
         </Button>
       )}
+    </div>
+  )
+}
+
+export function TransferEnabledControl() {
+  const state = useTransferStore(s => s.state)
+  const setConfig = useTransferStore(s => s.setConfig)
+  const disabled = !state || !state.supported
+  return (
+    <Switch
+      aria-label="自动接收文件"
+      checked={state?.config.enabled ?? false}
+      disabled={disabled}
+      onCheckedChange={next => {
+        if (!state)
+          return
+        setConfig(state.config.receiveDir, next).catch(reportError('保存文件接收开关失败'))
+      }}
+    />
+  )
+}
+
+export function TransferReceiveDirDescription() {
+  const state = useTransferStore(s => s.state)
+  if (!state)
+    return <>正在读取…</>
+  if (!state.supported)
+    return <>当前 gitsync 版本不支持文件传输，请先更新</>
+  return <span className="select-text break-all">{state.config.receiveDir || '默认下载目录'}</span>
+}
+
+export function TransferReceiveDirControl() {
+  const state = useTransferStore(s => s.state)
+  const setConfig = useTransferStore(s => s.setConfig)
+  const [busy, setBusy] = useState(false)
+  const disabled = !inMyGo || !state || !state.supported || busy
+
+  const pick = async () => {
+    if (!state || busy)
+      return
+    setBusy(true)
+    try {
+      const chosen = await Transfer.pickReceiveDir(state.config.receiveDir)
+      if (chosen)
+        await setConfig(chosen, state.config.enabled)
+    } catch (err) {
+      reportError('更改接收目录失败')(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="flex items-center gap-2">
+      {state?.config.receiveDir && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={disabled}
+          onClick={() => Transfer.openPath(state.config.receiveDir).catch(reportError('打开目录失败'))}
+        >
+          打开
+        </Button>
+      )}
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={disabled}
+        onClick={pick}
+      >
+        更改…
+      </Button>
     </div>
   )
 }

@@ -6,10 +6,19 @@ import (
 	"github.com/egoist/mygo"
 
 	"my-app/internal/settings"
+	"my-app/internal/transfer"
 	"my-app/internal/updates"
 )
 
 // Bind 注册所有服务，新增服务时在此追加。
-func Bind(store *settings.Store, mgr *updates.Manager) {
-	mygo.Bind(GitSync{}, System{}, Windows{}, Settings{store: store}, Startup{}, Updates{mgr: mgr})
+func Bind(store *settings.Store, mgr *updates.Manager, transfers *transfer.Manager) {
+	mygo.Bind(
+		GitSync{},
+		Transfer{mgr: transfers},
+		System{},
+		Windows{},
+		Settings{store: store},
+		Startup{},
+		Updates{mgr: mgr},
+	)
 }

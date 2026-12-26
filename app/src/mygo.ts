@@ -51,6 +51,45 @@ export interface SystemInfo {
   goVersion: string;
 }
 
+export interface TransferConfig {
+  receiveDir: string;
+  enabled: boolean;
+}
+
+export interface TransferItem {
+  name: string;
+  isDir: boolean;
+  size: number;
+}
+
+export interface TransferRecord {
+  id: string;
+  direction: string;
+  peer: string;
+  status: string;
+  title: string;
+  items: TransferItem[];
+  sourcePaths: string[];
+  saveDir?: string;
+  savedPaths: string[];
+  totalFiles: number;
+  completedFiles: number;
+  totalBytes: number;
+  transferredBytes: number;
+  currentFile?: string;
+  speedBps?: number;
+  createdAt: number;
+  updatedAt: number;
+  error?: string;
+}
+
+export interface TransferState {
+  supported: boolean;
+  config: TransferConfig;
+  transfers: TransferRecord[];
+  error?: string;
+}
+
 export interface UpdateState {
   current: string;
   latest?: string;
@@ -85,6 +124,62 @@ export const GitSync = {
    */
   setEnabled(ids: number[], enabled: boolean): Promise<void> {
     return call("GitSync.SetEnabled", ids, enabled);
+  },
+} as const;
+
+/** Transfer 管理文件传输、断点续传、接收配置以及原生文件/目录选择。 */
+export const Transfer = {
+  /** ClearCompleted 清除所有已完成的传输记录。 */
+  clearCompleted(): Promise<void> {
+    return call("Transfer.ClearCompleted");
+  },
+  /** OpenPath 在系统默认程序中打开目录或文件。 */
+  openPath(path: string): Promise<void> {
+    return call("Transfer.OpenPath", path);
+  },
+  /** Pause 暂停一个正在进行的发送任务，保留已传输部分以便续传。 */
+  pause(id: string): Promise<void> {
+    return call("Transfer.Pause", id);
+  },
+  /** PickFiles 打开原生多文件选择框，取消时返回空数组。 */
+  pickFiles(): Promise<string[]> {
+    return call("Transfer.PickFiles");
+  },
+  /** PickFolders 打开原生文件夹选择框（支持多选），取消时返回空数组。 */
+  pickFolders(): Promise<string[]> {
+    return call("Transfer.PickFolders");
+  },
+  /** PickReceiveDir 选择接收文件的自动保存目录，取消时返回空字符串。 */
+  pickReceiveDir(currentDir: string): Promise<string> {
+    return call("Transfer.PickReceiveDir", currentDir);
+  },
+  /** Refresh 从 gitsync 刷新传输记录与配置。 */
+  refresh(): Promise<TransferState> {
+    return call("Transfer.Refresh");
+  },
+  /** Remove 移除一条传输记录。 */
+  remove(id: string): Promise<void> {
+    return call("Transfer.Remove", id);
+  },
+  /** Resume 继续一个暂停或失败的发送任务。 */
+  resume(id: string): Promise<string> {
+    return call("Transfer.Resume", id);
+  },
+  /** RevealPath 在访达或资源管理器中定位并选中该文件/目录。 */
+  revealPath(path: string): Promise<void> {
+    return call("Transfer.RevealPath", path);
+  },
+  /** Send 发送一个或多个文件/文件夹到目标机器；resumeID 非空时继续之前的断点。 */
+  send(peer: string, paths: string[], resumeID: string): Promise<string> {
+    return call("Transfer.Send", peer, paths, resumeID);
+  },
+  /** SetConfig 修改接收保存目录与自动接收开关。 */
+  setConfig(receiveDir: string, enabled: boolean): Promise<TransferConfig> {
+    return call("Transfer.SetConfig", receiveDir, enabled);
+  },
+  /** State 返回当前缓存的传输状态与配置。 */
+  state(): Promise<TransferState> {
+    return call("Transfer.State");
   },
 } as const;
 
@@ -160,4 +255,6 @@ export const events = {
   settingsChanged: event<Settings>("settingsChanged"),
   /** UpdatesChanged 在更新状态变化后发送给所有窗口：检查进度、发现新版本、下载进度或修改自动检查选项。 */
   updatesChanged: event<UpdateState>("updatesChanged"),
+  /** TransfersChanged 在文件传输进度、状态或接收配置变化后发送给所有窗口。 */
+  transfersChanged: event<TransferState>("transfersChanged"),
 } as const;

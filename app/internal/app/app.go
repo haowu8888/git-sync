@@ -2,12 +2,15 @@
 package app
 
 import (
+	"context"
+
 	"github.com/egoist/mygo"
 
 	"my-app/internal/event"
 	"my-app/internal/gitsync"
 	"my-app/internal/service"
 	"my-app/internal/settings"
+	"my-app/internal/transfer"
 	"my-app/internal/updates"
 	"my-app/internal/window"
 )
@@ -28,14 +31,21 @@ func Run() error {
 	updater := updates.New(store, func(state updates.UpdateState) {
 		_ = event.UpdatesChanged.Broadcast(state)
 	})
-	service.Bind(store, updater)
+	transfers := transfer.New(func(state transfer.TransferState) {
+		_ = event.TransfersChanged.Broadcast(state)
+	})
+	service.Bind(store, updater, transfers)
 
+	watchCtx, stopWatch := context.WithCancel(context.Background())
 	mygo.App.WhenReady(func() {
 		window.CloseToTray(window.NewMain())
 		go watchSettings(store)
 		go updater.Watch()
+		go transfers.Watch(watchCtx)
 	})
 	err = mygo.App.Run()
+	stopWatch()
+	transfers.Shutdown()
 	gitsync.Wait()
 	return err
 }

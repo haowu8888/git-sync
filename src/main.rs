@@ -26,6 +26,9 @@ use gitsync::service::{Service, State};
 use gitsync::snapshot;
 use gitsync::status::Status;
 use gitsync::text::{clap_text, error_text};
+use gitsync::transfer::{
+    self, Direction, SendOptions, TransferConfig, TransferList, TransferStatus, TransferStore,
+};
 use gitsync::trust::TrustList;
 use gitsync::ui::{self, bold, commands, cyan, dim, eprintln, label, println, state, title, Tone};
 use gitsync::update::{self, VERSION};
@@ -123,6 +126,11 @@ enum Command {
         #[arg(required = true, num_args = 1..=2, value_name = "IP")]
         args: Vec<String>,
     },
+    /// 与已配对的机器传输文件或文件夹（支持断点续传）
+    Transfer {
+        #[command(subcommand)]
+        action: TransferAction,
+    },
 
     // 以下命令不在帮助中列出：后台服务、git 或自动化测试会用到，冲突时会提示使用 resolve。
     /// 查看或解决冲突
@@ -211,6 +219,55 @@ enum RepoAction {
 }
 
 #[derive(Subcommand)]
+enum TransferAction {
+    /// 发送一个或多个文件/文件夹到已配对的机器
+    Send {
+        /// 目标机器名
+        #[arg(value_name = "机器")]
+        machine: String,
+        /// 要发送的文件或文件夹路径
+        #[arg(required = true, value_name = "路径")]
+        paths: Vec<PathBuf>,
+        /// 指定要续传的传输 ID
+        #[arg(long, value_name = "ID")]
+        resume: Option<String>,
+        /// 以 NDJSON 逐行输出实时进度事件
+        #[arg(long)]
+        json: bool,
+        /// 标准输入关闭时优雅暂停（保留断点）
+        #[arg(long, hide = true)]
+        until_stdin_closes: bool,
+    },
+    /// 列出文件传输记录与接收配置
+    #[command(alias = "ls")]
+    List {
+        /// 以 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看或修改自动接收保存目录及开关
+    Config {
+        /// 自动保存接收文件的目录（绝对路径）
+        #[arg(long = "dir", value_name = "目录")]
+        receive_dir: Option<String>,
+        /// 是否允许自动接收来自已配对机器的文件
+        #[arg(long, value_name = "true|false")]
+        enabled: Option<bool>,
+        /// 以 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 移除一条传输记录（未完成的接收会同时清理暂存文件）
+    #[command(alias = "rm")]
+    Remove {
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// 清除所有已完成的传输记录
+    Clear,
+}
+
+#[derive(Subcommand)]
 enum ServiceAction {
     /// 安装或更新
     Install,
@@ -271,10 +328,12 @@ fn run() -> Result<()> {
             .with_writer(Mutex::new(LogFile::open(path)?))
             .init(),
         // 标准输出用于传输 git 协议，或供其他程序读取。
-        Command::Connect { .. } | Command::List { json: true } => tracing_subscriber::fmt()
-            .with_env_filter(filter())
-            .with_writer(std::io::stderr)
-            .init(),
+        Command::Connect { .. } | Command::List { json: true } | Command::Transfer { .. } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter())
+                .with_writer(std::io::stderr)
+                .init()
+        }
         Command::Service {
             action: ServiceAction::Run { log_file },
         } => tracing_subscriber::fmt()
@@ -307,6 +366,7 @@ fn run() -> Result<()> {
             machine,
             fingerprint,
         } => return trust(machine, fingerprint),
+        Command::Transfer { action } => return run_transfer(action, cli.machine_id.clone()),
         Command::List { json } => {
             let config = Config {
                 machine_id: cli.machine_id.clone(),
@@ -450,7 +510,8 @@ fn run() -> Result<()> {
         | Command::Unlink { .. }
         | Command::Update { .. }
         | Command::Daemon { .. }
-        | Command::Unpair { .. } => {
+        | Command::Unpair { .. }
+        | Command::Transfer { .. } => {
             unreachable!("handled above")
         }
         Command::Status => ui::print!("{}", Status::collect(&git, &machine_id, config)?),
@@ -1186,6 +1247,146 @@ fn resolve(
         }
     }
     Ok(())
+}
+
+/// `gitsync transfer ...`
+fn run_transfer(action: &TransferAction, local_machine: Option<String>) -> Result<()> {
+    match action {
+        TransferAction::Send {
+            machine,
+            paths,
+            resume,
+            json,
+            until_stdin_closes,
+        } => {
+            let record = transfer::send(SendOptions {
+                machine: machine.clone(),
+                paths: paths.clone(),
+                resume_id: resume.clone(),
+                json: *json,
+                until_stdin_closes: *until_stdin_closes,
+                local_machine,
+            })?;
+            if !*json {
+                match record.status {
+                    TransferStatus::Completed => ui::done(&format!(
+                        "已发送到 {machine}：{}（{} 个文件，{}）",
+                        record.title,
+                        record.total_files,
+                        format_bytes(record.total_bytes)
+                    )),
+                    TransferStatus::Paused => ui::note(&format!(
+                        "已暂停发送到 {machine}：{}（已传 {} / {}），可稍后继续",
+                        record.title,
+                        format_bytes(record.transferred_bytes),
+                        format_bytes(record.total_bytes)
+                    )),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        TransferAction::List { json } => {
+            let config = TransferConfig::load()?.effective()?;
+            let transfers = TransferStore::load()?;
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&TransferList { config, transfers })?
+                );
+                return Ok(());
+            }
+            println!(
+                "{}{}",
+                label("保存目录", 10),
+                if config.enabled {
+                    config.receive_dir.clone()
+                } else {
+                    format!("{}（已关闭自动接收）", config.receive_dir)
+                }
+            );
+            if transfers.is_empty() {
+                println!("{}", dim("暂无传输记录"));
+                return Ok(());
+            }
+            for item in transfers {
+                let arrow = match item.direction {
+                    Direction::Send => "↑ 发给",
+                    Direction::Receive => "↓ 来自",
+                };
+                let (tone, text) = match item.status {
+                    TransferStatus::Running => (Tone::Busy, "传输中"),
+                    TransferStatus::Paused => (Tone::Warn, "已暂停"),
+                    TransferStatus::Completed => (Tone::Good, "已完成"),
+                    TransferStatus::Failed => (Tone::Bad, "失败"),
+                };
+                println!(
+                    "  {} {} {} · {} · {} / {} · {}",
+                    dim(&item.id[..item.id.len().min(8)]),
+                    arrow,
+                    bold(&item.peer),
+                    item.title,
+                    format_bytes(item.transferred_bytes),
+                    format_bytes(item.total_bytes),
+                    state(tone, text)
+                );
+                if let Some(err) = item.error {
+                    println!("    {}", dim(&err));
+                }
+            }
+            Ok(())
+        }
+        TransferAction::Config {
+            receive_dir,
+            enabled,
+            json,
+        } => {
+            let effective = if receive_dir.is_some() || enabled.is_some() {
+                transfer::set_config(receive_dir.clone(), *enabled)?
+            } else {
+                TransferConfig::load()?.effective()?
+            };
+            if *json {
+                println!("{}", serde_json::to_string(&effective)?);
+                return Ok(());
+            }
+            println!("{}{}", label("保存目录", 10), effective.receive_dir);
+            println!(
+                "{}{}",
+                label("自动接收", 10),
+                if effective.enabled { "开启" } else { "关闭" }
+            );
+            Ok(())
+        }
+        TransferAction::Remove { id } => {
+            if !TransferStore::remove(id)? {
+                bail!("找不到传输记录：{id}");
+            }
+            ui::done("已移除传输记录");
+            Ok(())
+        }
+        TransferAction::Clear => {
+            let count = TransferStore::clear_completed()?;
+            ui::done(&format!("已清除 {count} 条已完成记录"));
+            Ok(())
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// `gitsync trust <machine> <fingerprint>`

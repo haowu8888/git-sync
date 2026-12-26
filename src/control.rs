@@ -10,6 +10,7 @@ use std::env;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,13 +24,18 @@ use crate::discovery::repo_id;
 use crate::folders::{folder_path, Folder, Folders, Link};
 use crate::git::Git;
 use crate::identity::Identity;
-use crate::serve::{accept, listen, Gate, PROTOCOL};
+use crate::serve::{accept_with_limit, listen, Gate, PROTOCOL};
 use crate::service::Service;
 use crate::text::error_text;
+use crate::transfer::{self, TransferConfig};
 use crate::trust::TrustList;
 
 /// 后台服务监听的端口。
 pub const PORT: u16 = 7432;
+/// 控制与文件传输共用端口时的总并发上限（为启停命令保留充足名额）。
+const MAX_TOTAL_CONNECTIONS: usize = 24;
+/// 同时接受的文件传输会话上限。
+const MAX_TRANSFERS: usize = 8;
 /// 请求中有两个路径。
 const MAX_LINE: usize = 16 * 1024;
 /// 对方可能要先移除旧版服务，在 Windows 上需要几秒。
@@ -107,14 +113,25 @@ pub fn start() -> Result<u16> {
     let identity = Identity::load_or_create()?;
     let (listeners, port) = listen(port("GITSYNC_CONTROL_PORT"))?;
     let gate = Gate::default();
-    accept(listeners, move |sock| answer(&gate, &identity, sock));
+    let active_transfers = Arc::new(AtomicUsize::new(0));
+    accept_with_limit(listeners, MAX_TOTAL_CONNECTIONS, move |sock| {
+        answer(&gate, &identity, &active_transfers, sock)
+    });
     Ok(port)
 }
 
-fn answer(gate: &Gate, identity: &Identity, sock: std::net::TcpStream) -> Result<()> {
+fn answer(
+    gate: &Gate,
+    identity: &Identity,
+    active_transfers: &Arc<AtomicUsize>,
+    sock: std::net::TcpStream,
+) -> Result<()> {
     let Some(mut visitor) = gate.admit(sock, identity, MAX_LINE)? else {
         return Ok(());
     };
+    if visitor.line.trim_end_matches('\r') == transfer::HANDSHAKE_LINE {
+        return answer_transfer(visitor, active_transfers);
+    }
     let answer = match visitor.refused {
         Some(reason) => format!("error {reason}\n"),
         None => match handle(&visitor.line, &visitor.machine) {
@@ -128,6 +145,52 @@ fn answer(gate: &Gate, identity: &Identity, sock: std::net::TcpStream) -> Result
     visitor.conn.send_close_notify();
     let _ = visitor.conn.complete_io(&mut visitor.sock);
     Ok(())
+}
+
+fn answer_transfer(
+    mut visitor: crate::serve::Visitor,
+    active_transfers: &Arc<AtomicUsize>,
+) -> Result<()> {
+    struct TransferSlot(Arc<AtomicUsize>);
+    impl Drop for TransferSlot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let refusal = if let Some(reason) = visitor.refused {
+        Some(reason)
+    } else if !TransferConfig::load().map(|c| c.enabled).unwrap_or(true) {
+        Some("对方已关闭文件接收".to_string())
+    } else {
+        None
+    };
+
+    if let Some(reason) = refusal {
+        let mut stream = rustls::Stream::new(&mut visitor.conn, &mut visitor.sock);
+        stream.write_all(format!("error {reason}\n").as_bytes())?;
+        stream.flush()?;
+        visitor.conn.send_close_notify();
+        let _ = visitor.conn.complete_io(&mut visitor.sock);
+        return Ok(());
+    }
+
+    let _slot = TransferSlot(active_transfers.clone());
+    if active_transfers.fetch_add(1, Ordering::SeqCst) >= MAX_TRANSFERS {
+        let mut stream = rustls::Stream::new(&mut visitor.conn, &mut visitor.sock);
+        stream.write_all("error 对方同时进行的传输任务过多，请稍后重试\n".as_bytes())?;
+        stream.flush()?;
+        visitor.conn.send_close_notify();
+        let _ = visitor.conn.complete_io(&mut visitor.sock);
+        return Ok(());
+    }
+
+    {
+        let mut stream = rustls::Stream::new(&mut visitor.conn, &mut visitor.sock);
+        stream.write_all(b"ok\n")?;
+        stream.flush()?;
+    }
+    transfer::handle_session(visitor.conn, visitor.sock, &visitor.machine)
 }
 
 /// 执行 `machine` 发来的请求，返回本机的目录。

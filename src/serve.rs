@@ -171,6 +171,15 @@ pub(crate) fn accept(
     listeners: Vec<TcpListener>,
     handle: impl Fn(TcpStream) -> Result<()> + Send + Sync + 'static,
 ) {
+    accept_with_limit(listeners, MAX_CONNECTIONS, handle);
+}
+
+/// 接受连接，同时最多 `limit` 个并发处理线程，多余的丢弃。
+pub(crate) fn accept_with_limit(
+    listeners: Vec<TcpListener>,
+    limit: usize,
+    handle: impl Fn(TcpStream) -> Result<()> + Send + Sync + 'static,
+) {
     /// 占用的名额，处理完（包括 panic）后归还。
     struct Slot(Arc<AtomicUsize>);
     impl Drop for Slot {
@@ -185,7 +194,7 @@ pub(crate) fn accept(
         thread::spawn(move || {
             for sock in listener.incoming().flatten() {
                 let slot = Slot(active.clone());
-                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                if active.fetch_add(1, Ordering::SeqCst) >= limit {
                     debug!("连接过多，丢弃一个");
                     continue;
                 }

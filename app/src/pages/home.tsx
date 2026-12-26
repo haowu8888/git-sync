@@ -1,13 +1,16 @@
-// 首页：检查 gitsync 是否可用，列出同步目录，用开关启动或停止。
+// 首页：在「仓库同步」与「文件传输」之间切换，管理已配对电脑的同步目录与点对点文件传输。
 
-import { CircleAlertIcon, DownloadIcon, FolderIcon, PlayIcon, RefreshCwIcon, SettingsIcon, SquareIcon } from 'lucide-react'
+import { CircleAlertIcon, DownloadIcon, FolderGit2Icon, FolderIcon, PlayIcon, RefreshCwIcon, SendIcon, SettingsIcon, SquareIcon } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 
+import { TransferPanel } from '@/components/transfer-panel'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
+import { RadioGroupPrimitive, RadioPrimitive } from '@/components/ui/radio-group'
+import { SegmentedControl, SegmentedControlItem } from '@/components/ui/segmented-control'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -19,6 +22,7 @@ import { cn } from '@/lib/utils'
 import { GitSync, Windows } from '@/mygo'
 import { errorText, useGitSyncStore } from '@/stores/gitsync'
 import type { Folder, Link, Overview } from '@/stores/gitsync'
+import { useTransferStore } from '@/stores/transfer'
 import { useUpdatesStore } from '@/stores/updates'
 
 import { appConfig } from '../../app.config.ts'
@@ -39,15 +43,23 @@ function reportError(title: string) {
   })
 }
 
+type HomeView = 'sync' | 'transfer'
+
 export function HomePage() {
+  const [view, setView] = useState<HomeView>('sync')
   const overview = useGitSyncStore(state => state.overview)
   const error = useGitSyncStore(state => state.error)
   const subscribe = useGitSyncStore(state => state.subscribe)
   const hasUpdate = useUpdatesStore(state => state.state?.newer ?? false)
   const subscribeUpdates = useUpdatesStore(state => state.subscribe)
+  const subscribeTransfers = useTransferStore(state => state.subscribe)
+  const activeTransferCount = useTransferStore(
+    state => state.state?.transfers.filter(t => t.status === 'running').length ?? 0,
+  )
 
   useEffect(() => subscribe(), [subscribe])
   useEffect(() => subscribeUpdates(), [subscribeUpdates])
+  useEffect(() => subscribeTransfers(), [subscribeTransfers])
 
   return (
     <div className="flex h-svh flex-col">
@@ -62,14 +74,37 @@ export function HomePage() {
             </span>
           )}
         </div>
-        <div className="flex items-center gap-1">
-          <RefreshButton />
-          <IconButton label={hasUpdate ? '设置（有新版本）' : '设置'} disabled={!inMyGo} onClick={() => Windows.openSettings()}>
-            <span className="relative inline-flex">
-              <SettingsIcon aria-hidden="true" />
-              {hasUpdate && <span aria-hidden="true" className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-destructive" />}
-            </span>
-          </IconButton>
+        <div className="flex shrink-0 items-center gap-2">
+          {overview?.install === 'ready' && (
+            <SegmentedControl
+              aria-label="主视图"
+              size="sm"
+              render={<RadioGroupPrimitive value={view} onValueChange={v => setView(v as HomeView)} />}
+            >
+              <SegmentedControlItem render={<RadioPrimitive.Root value="sync" />}>
+                <FolderGit2Icon aria-hidden="true" />
+                仓库同步
+              </SegmentedControlItem>
+              <SegmentedControlItem render={<RadioPrimitive.Root value="transfer" />}>
+                <SendIcon aria-hidden="true" />
+                文件传输
+                {activeTransferCount > 0 && (
+                  <Badge variant="info" className="ml-0.5 px-1.5 text-[11px] tabular-nums">
+                    {activeTransferCount}
+                  </Badge>
+                )}
+              </SegmentedControlItem>
+            </SegmentedControl>
+          )}
+          <div className="flex items-center gap-1">
+            <RefreshButton />
+            <IconButton label={hasUpdate ? '设置（有新版本）' : '设置'} disabled={!inMyGo} onClick={() => Windows.openSettings()}>
+              <span className="relative inline-flex">
+                <SettingsIcon aria-hidden="true" />
+                {hasUpdate && <span aria-hidden="true" className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-destructive" />}
+              </span>
+            </IconButton>
+          </div>
         </div>
       </header>
 
@@ -82,14 +117,14 @@ export function HomePage() {
           </Alert>
         )}
         {overview
-          ? <Content overview={overview} />
+          ? <Content overview={overview} view={view} />
           : !error && <Spinner aria-label="正在读取" className="m-auto text-muted-foreground" />}
       </main>
     </div>
   )
 }
 
-function Content({ overview }: { overview: Overview }) {
+function Content({ overview, view }: { overview: Overview, view: HomeView }) {
   if (overview.install === 'missing') {
     return (
       <Notice icon={<DownloadIcon aria-hidden="true" />} title="没有找到 gitsync">
@@ -108,6 +143,8 @@ function Content({ overview }: { overview: Overview }) {
       </Notice>
     )
   }
+  if (view === 'transfer')
+    return <TransferPanel paired={overview.paired} />
   if (overview.folders.length === 0) {
     return (
       <Notice icon={<FolderIcon aria-hidden="true" />} title="还没有同步目录">
@@ -355,10 +392,14 @@ function StateBadge({ tone, state, detail }: Pick<Folder, 'tone' | 'state' | 'de
 /** 手动刷新时按钮转到读取完成；定时刷新不显示。 */
 function useManualRefresh() {
   const refresh = useGitSyncStore(state => state.refresh)
+  const refreshTransfer = useTransferStore(state => state.refresh)
   const [loading, setLoading] = useState(false)
   const run = () => {
     setLoading(true)
-    refresh().finally(() => setLoading(false))
+    Promise.allSettled([
+      refresh(),
+      refreshTransfer(),
+    ]).finally(() => setLoading(false))
   }
   return { loading, run }
 }

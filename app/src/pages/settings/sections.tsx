@@ -11,6 +11,9 @@ import {
   OpenAtLoginControl,
   RuntimeValue,
   ThemeControl,
+  TransferEnabledControl,
+  TransferReceiveDirControl,
+  TransferReceiveDirDescription,
   VersionDescription,
   VersionValue,
 } from './controls'
@@ -56,6 +59,21 @@ export const SECTIONS: SettingSection[] = [
             label: '主题色',
             description: '按钮、焦点框等强调元素的颜色',
             control: <AccentControl />,
+          },
+        ],
+      },
+      {
+        title: '文件传输',
+        items: [
+          {
+            label: '自动接收文件',
+            description: '允许已配对的电脑通过 Tailscale 或局域网直接向本机发送文件与文件夹',
+            control: <TransferEnabledControl />,
+          },
+          {
+            label: '保存目录',
+            description: <TransferReceiveDirDescription />,
+            control: <TransferReceiveDirControl />,
           },
         ],
       },

@@ -24,6 +24,7 @@ pub mod snapshot;
 pub mod status;
 pub mod text;
 pub mod tls;
+pub mod transfer;
 pub mod trust;
 pub mod ui;
 pub mod update;

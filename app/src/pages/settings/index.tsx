@@ -13,6 +13,7 @@ import { WindowControls } from '@/components/window-controls'
 import { inMyGo } from '@/lib/env'
 import { cn } from '@/lib/utils'
 import { Settings } from '@/mygo'
+import { useTransferStore } from '@/stores/transfer'
 import { useUpdatesStore } from '@/stores/updates'
 
 import { SECTIONS } from './sections'
@@ -41,6 +42,7 @@ export function SettingsPage() {
   }, [])
 
   useEffect(() => useUpdatesStore.getState().subscribe(), [])
+  useEffect(() => useTransferStore.getState().subscribe(), [])
 
   const active = SECTIONS.find(s => s.id === activeId) ?? SECTIONS[0]!
 

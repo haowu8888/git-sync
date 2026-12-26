@@ -134,6 +134,33 @@ func SetEnabled(ctx context.Context, ids []int, enabled bool) error {
 	return err
 }
 
+// Program 返回 gitsync 可执行文件的完整路径。
+func Program() (string, error) { return find() }
+
+// Command 构造一个带正确 PATH、隐藏控制台窗口的 gitsync 命令，供流式子进程使用。
+func Command(ctx context.Context, program string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, program, args...)
+	cmd.Env = environ()
+	cmd.WaitDelay = time.Second
+	hideConsole(cmd)
+	return cmd
+}
+
+// Run 查找并执行一次 gitsync 命令，返回标准输出。
+func Run(ctx context.Context, timeout time.Duration, args ...string) ([]byte, error) {
+	program, err := find()
+	if err != nil {
+		return nil, errors.New("没有找到 gitsync")
+	}
+	return run(ctx, timeout, program, args...)
+}
+
+// FormatError 清理 gitsync 标准错误中的前缀符号。
+func FormatError(stderr string) string { return errorText(stderr) }
+
+// ExitUsage 是命令行参数不被旧版 gitsync 支持时的退出码。
+const ExitUsage = exitUsage
+
 // commandError 是 gitsync 执行失败的原因，显示它打印的说明。
 type commandError struct {
 	text string
