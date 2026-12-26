@@ -21,6 +21,7 @@ import { fromNow } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { Startup, System, Transfer } from '@/mygo'
 import type { SystemInfo } from '@/mygo'
+import { useGitSyncStore } from '@/stores/gitsync'
 import { useSettingsStore } from '@/stores/settings'
 import type { Settings } from '@/stores/settings'
 import { useTransferStore } from '@/stores/transfer'
@@ -142,22 +143,33 @@ function formatBytes(bytes: number) {
   return `${bytes} B`
 }
 
-/** 版本行的说明：版本号、检查/下载进度、可用新版本或报错信息。 */
+/** 版本行的说明：桌面端与命令行/后台服务版本、检查/下载进度、可用新版本或报错信息。 */
 export function VersionDescription() {
   const state = useUpdatesStore(s => s.state)
   if (!state)
     return <>{appName}</>
   const parts = [`${appName} ${state.current || appConfig.version}`]
+  if (state.cliCurrent)
+    parts.push(`gitsync ${state.cliCurrent}`)
   if (state.installing) {
-    parts.push(state.size
-      ? `正在下载 ${formatBytes(state.done)} / ${formatBytes(state.size)}`
-      : '正在下载更新…')
+    if (state.stage && state.size && state.done > 0 && state.done < state.size)
+      parts.push(`${state.stage} ${formatBytes(state.done)} / ${formatBytes(state.size)}`)
+    else if (state.stage)
+      parts.push(state.stage)
+    else if (state.size)
+      parts.push(`正在下载 ${formatBytes(state.done)} / ${formatBytes(state.size)}`)
+    else
+      parts.push('正在下载更新…')
   } else if (state.checking) {
     parts.push('正在检查网盘更新…')
   } else if (state.error) {
     parts.push(state.error)
-  } else if (state.newer && state.latest) {
-    parts.push(`发现新版本 ${state.latest}`)
+  } else if (state.appNewer && state.cliNewer && state.latest && state.cliLatest) {
+    parts.push(`发现新版本：应用 ${state.latest}、命令行 ${state.cliLatest}（将一并更新并重启后台服务）`)
+  } else if (state.appNewer && state.latest) {
+    parts.push(`发现应用新版本 ${state.latest}`)
+  } else if (state.cliNewer && state.cliLatest) {
+    parts.push(`发现命令行与后台服务新版本 ${state.cliLatest}`)
   } else if (state.checked) {
     parts.push(`已是最新 · 上次检查于 ${fromNow(new Date(state.checked).toISOString())}`)
   } else {
@@ -171,6 +183,36 @@ export function CheckUpdatesControl() {
   const check = useUpdatesStore(s => s.check)
   const install = useUpdatesStore(s => s.install)
   const busy = Boolean(state?.checking || state?.installing)
+
+  const updateLabel = () => {
+    if (state?.installing)
+      return '正在更新'
+    if (state?.appNewer && state?.cliNewer)
+      return '一键更新'
+    if (state?.cliNewer && !state?.appNewer && state.cliLatest)
+      return `更新服务到 ${state.cliLatest}`
+    return `更新到 ${state?.latest}`
+  }
+
+  const onInstall = () => {
+    const cliOnly = Boolean(state?.cliNewer && !state?.appNewer)
+    const cliLatest = state?.cliLatest
+    install()
+      .then(() => {
+        if (cliOnly) {
+          useGitSyncStore.getState().refresh().catch(() => {})
+          useTransferStore.getState().refresh().catch(() => {})
+          toastManager.add({
+            type: 'success',
+            title: cliLatest
+              ? `命令行与后台服务已更新到 ${cliLatest}`
+              : '命令行与后台服务已更新',
+          })
+        }
+      })
+      .catch(reportError('安装更新失败'))
+  }
+
   return (
     <div className="flex items-center gap-2">
       <Button
@@ -183,17 +225,15 @@ export function CheckUpdatesControl() {
       >
         检查更新
       </Button>
-      {state?.newer && state.latest && (
+      {state?.newer && (
         <Button
           type="button"
           size="sm"
           disabled={!inMyGo || busy}
           loading={state.installing}
-          onClick={() => install().catch(reportError('安装更新失败'))}
+          onClick={onInstall}
         >
-          {state.installing
-            ? '正在更新'
-            : `更新到 ${state.latest}`}
+          {updateLabel()}
         </Button>
       )}
     </div>

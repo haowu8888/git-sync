@@ -21,7 +21,7 @@ import type { ComponentProps } from 'react'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs'
 import { toastManager } from '@/components/ui/toast'
@@ -29,7 +29,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from '@/components/ui/tooltip'
 import { inMyGo } from '@/lib/env'
 import { fromNow } from '@/lib/time'
 import { cn } from '@/lib/utils'
-import { Transfer } from '@/mygo'
+import { Transfer, Windows } from '@/mygo'
 import { errorText } from '@/stores/gitsync'
 import type { Machine } from '@/stores/gitsync'
 import { useTransferStore } from '@/stores/transfer'
@@ -149,9 +149,16 @@ export function TransferPanel({ paired }: { paired: Machine[] }) {
           </EmptyMedia>
           <EmptyTitle>当前 gitsync 版本不支持文件传输</EmptyTitle>
           <EmptyDescription>
-            请先在两台电脑上更新命令行程序 gitsync 并重启后台服务。
+            请在设置中点击检查更新，一键更新命令行与后台服务后再试。
           </EmptyDescription>
         </EmptyHeader>
+        {inMyGo && (
+          <EmptyContent>
+            <Button type="button" size="sm" onClick={() => Windows.openSettings()}>
+              打开设置更新
+            </Button>
+          </EmptyContent>
+        )}
       </Empty>
     )
   }

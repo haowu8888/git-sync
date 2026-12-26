@@ -93,7 +93,11 @@ export interface TransferState {
 export interface UpdateState {
   current: string;
   latest?: string;
+  appNewer: boolean;
   newer: boolean;
+  cliCurrent?: string;
+  cliLatest?: string;
+  cliNewer: boolean;
   portable: boolean;
   file?: string;
   size?: number;
@@ -101,6 +105,7 @@ export interface UpdateState {
   checked?: number;
   checking: boolean;
   installing: boolean;
+  stage?: string;
   done: number;
   error?: string;
   autoCheck: boolean;

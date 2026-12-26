@@ -61,3 +61,45 @@ func TestVerifyUpdate(t *testing.T) {
 		t.Fatal("篡改文件应拒绝")
 	}
 }
+
+func TestNewestCLIAndVersionParsing(t *testing.T) {
+	files := []shareFile{
+		{Type: 0, Name: "gitsync-setup-0.2.9-amd64.exe", Path: "p1"},
+		{Type: 0, Name: "gitsync-0.8.3-windows-x64.exe", Path: "c3"},
+		{Type: 0, Name: "gitsync-0.8.10-windows-x64.exe", Path: "c10"},
+		{Type: 0, Name: "gitsync-0.8.10-macos-arm64", Path: "m10"},
+	}
+	gotWin, vWin := newestCLI(files, "windows", "amd64")
+	if gotWin == nil || vWin != "0.8.10" || gotWin.Path != "c10" {
+		t.Fatalf("win cli = %+v %q", gotWin, vWin)
+	}
+	gotMac, vMac := newestCLI(files, "darwin", "arm64")
+	if gotMac == nil || vMac != "0.8.10" || gotMac.Path != "m10" {
+		t.Fatalf("mac cli = %+v %q", gotMac, vMac)
+	}
+	if got := parseVersionOutput("gitsync 0.8.10\r\n"); got != "0.8.10" {
+		t.Fatalf("parseVersionOutput = %q", got)
+	}
+}
+
+func TestReplaceBinarySwapsContent(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "gitsync.exe")
+	staged := filepath.Join(dir, "downloaded.exe")
+	if err := os.WriteFile(target, []byte("old-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, []byte("new-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceBinary(staged, target); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "new-bin" {
+		t.Fatalf("replaced content = %q, want %q", got, "new-bin")
+	}
+}
