@@ -114,22 +114,32 @@ export function AccentControl() {
 
 export function OpenAtLoginControl() {
   const [on, setOn] = useState<boolean>()
+  const [saving, setSaving] = useState(false)
   useEffect(() => {
-    if (inMyGo)
-      Startup.openAtLogin().then(setOn)
-  }, [])
+    if (!inMyGo || saving)
+      return
+    let active = true
+    const refresh = () => Startup.openAtLogin().then(value => {
+      if (active)
+        setOn(value)
+    }).catch(reportError('读取桌面端自启状态失败'))
+    refresh()
+    window.addEventListener('focus', refresh)
+    return () => {
+      active = false
+      window.removeEventListener('focus', refresh)
+    }
+  }, [saving])
   return (
     <Switch
-      aria-label={`登录时打开 ${appName}`}
+      aria-label="开机自启桌面端"
       checked={on ?? false}
-      disabled={on === undefined}
+      disabled={on === undefined || saving}
       onCheckedChange={next => {
-        setOn(next)
-        // 失败时（如开发版本没有 app bundle）恢复为系统中的实际状态。
-        Startup.setOpenAtLogin(next).catch(err => {
-          Startup.openAtLogin().then(setOn)
-          reportError('设置登录时打开失败')(err)
-        })
+        setSaving(true)
+        Startup.setOpenAtLogin(next)
+          .catch(reportError('设置桌面端自启失败'))
+          .finally(() => setSaving(false))
       }}
     />
   )

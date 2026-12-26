@@ -105,7 +105,7 @@ var (
 	pending   sync.WaitGroup
 )
 
-// Wait 等待进行中的 SetEnabled 完成。退出前调用，否则可能只改了一边的机器。
+// Wait 在退出前等待目录和后台服务的启停操作完成。
 func Wait() { pending.Wait() }
 
 // SetEnabled 启动或停止编号为 ids 的目录，与它们关联的机器一起。

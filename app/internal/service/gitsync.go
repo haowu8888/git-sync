@@ -12,6 +12,21 @@ import (
 // GitSync 查看和控制 gitsync 的同步目录。
 type GitSync struct{}
 
+// Background 返回本机 CLI 后台服务的运行和自启状态。
+func (GitSync) Background(ctx context.Context) (gitsync.BackgroundState, error) {
+	return gitsync.Background(ctx)
+}
+
+// SetRunning 启动或关闭本机 CLI，不修改目录和配对电脑的设置。
+func (GitSync) SetRunning(ctx context.Context, running bool) error {
+	return gitsync.SetRunning(ctx, running)
+}
+
+// SetAutostart 设置本机 CLI 是否随系统启动。
+func (GitSync) SetAutostart(ctx context.Context, enabled bool) error {
+	return gitsync.SetAutostart(ctx, enabled)
+}
+
 // Overview 检查 gitsync 是否可用，并返回全部同步目录。
 func (GitSync) Overview(ctx context.Context) (gitsync.Overview, error) {
 	return gitsync.Load(ctx)

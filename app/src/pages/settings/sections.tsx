@@ -17,6 +17,7 @@ import {
   VersionDescription,
   VersionValue,
 } from './controls'
+import { AutostartControl, ServiceControl, ServiceDescription } from './startup'
 
 export interface SettingItem {
   label: string
@@ -81,8 +82,19 @@ export const SECTIONS: SettingSection[] = [
         title: '启动',
         items: [
           {
-            label: `登录时打开 ${appName}`,
+            label: '开机自启桌面端',
+            description: `登录系统时打开 ${appName} 窗口`,
             control: <OpenAtLoginControl />,
+          },
+          {
+            label: '开机自启 CLI',
+            description: '登录后自动在后台同步，无需打开桌面端',
+            control: <AutostartControl />,
+          },
+          {
+            label: 'CLI 后台服务',
+            description: <ServiceDescription />,
+            control: <ServiceControl />,
           },
         ],
       },

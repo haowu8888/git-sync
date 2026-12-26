@@ -55,7 +55,7 @@ make build                    # 构建全部，也可以只构建：make macos �
 
    配对码每次不同，以 pc1 打印的为准；`--host` 填 pc1 的 IP，端口可省略。
 
-2. 两台电脑都在仓库中运行一次，开始同步（首次运行会安装后台服务，以后登录时自动启动）：
+2. 两台电脑都在仓库中运行一次，开始同步（首次安装后台服务默认开启自启，已有自启设置会保留）：
 
    ```sh
    gitsync start .
@@ -73,6 +73,24 @@ make build                    # 构建全部，也可以只构建：make macos �
    只想临时测试，可以不装服务，在两边各运行 `gitsync watch`（Ctrl+C 停止）。
 
 3. 在 pc1 修改文件或切换分支，几秒后 pc2 会跟着变化。用 `gitsync status` 查看状态。
+
+## 开机自启与本机后台同步
+
+打开桌面端的「设置 → 通用 → 启动」，可以分别设置登录时是否打开桌面端、是否启动 CLI 后台服务。只开启 CLI 就能在后台同步。点「启动 CLI」或「关闭 CLI」可以立即控制本机后台同步。
+
+在终端中也可以管理同一个 CLI 后台服务。
+
+```sh
+gitsync service status          # 查看运行和自启状态，可加 --json
+gitsync service autostart on   # 开启自启
+gitsync service autostart off  # 关闭自启
+gitsync service start          # 启动本机后台同步
+gitsync service stop           # 关闭本机后台同步
+```
+
+切换自启不改变当前运行状态。首次用 `service start` 启动时默认为手动模式。关闭 CLI 会保留各目录的开关和自启设置，配对电脑继续运行。再次启动时会恢复已启用目录的同步。`gitsync stop` 仍用于停用目录并通知配对电脑。
+
+Windows、macOS 和多数 Linux 环境在用户登录时自启，runit 在用户的 runsvdir 启动时自启。
 
 ## 分支跟随规则
 

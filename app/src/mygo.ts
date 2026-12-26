@@ -4,6 +4,11 @@ import { call, event } from "mygo-runtime";
 
 // ---- Types ----
 
+export interface BackgroundState {
+  running: boolean;
+  autostart: boolean;
+}
+
 export interface Folder {
   id: number;
   path: string;
@@ -116,6 +121,10 @@ export interface UpdateState {
 
 /** GitSync 查看和控制 gitsync 的同步目录。 */
 export const GitSync = {
+  /** Background 返回本机 CLI 后台服务的运行和自启状态。 */
+  background(): Promise<BackgroundState> {
+    return call("GitSync.Background");
+  },
   /** OpenFolder 在访达或资源管理器中打开目录。 */
   openFolder(path: string): Promise<void> {
     return call("GitSync.OpenFolder", path);
@@ -124,12 +133,20 @@ export const GitSync = {
   overview(): Promise<Overview> {
     return call("GitSync.Overview");
   },
+  /** SetAutostart 设置本机 CLI 是否随系统启动。 */
+  setAutostart(enabled: boolean): Promise<void> {
+    return call("GitSync.SetAutostart", enabled);
+  },
   /**
    * SetEnabled 启动或停止这些目录的同步，与它们关联的机器一起。
    * 窗口中途关闭时也执行完，避免只改了一边。
    */
   setEnabled(ids: number[], enabled: boolean): Promise<void> {
     return call("GitSync.SetEnabled", ids, enabled);
+  },
+  /** SetRunning 启动或关闭本机 CLI，不修改目录和配对电脑的设置。 */
+  setRunning(running: boolean): Promise<void> {
+    return call("GitSync.SetRunning", running);
   },
 } as const;
 

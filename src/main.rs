@@ -34,6 +34,9 @@ use gitsync::ui::{self, bold, commands, cyan, dim, eprintln, label, println, sta
 use gitsync::update::{self, VERSION};
 use gitsync::watch;
 
+mod cli_service;
+use cli_service::{ensure_daemon, ServiceAction};
+
 /// 在多台电脑之间实时同步 git 仓库
 #[derive(Parser)]
 #[command(version = VERSION)]
@@ -143,8 +146,7 @@ enum Command {
         #[arg(long, value_name = "机器", num_args = 0..=1, default_missing_value = "")]
         keep_mine: Option<String>,
     },
-    /// 安装或移除后台服务（`start` 会自动安装）
-    #[command(hide = true)]
+    /// 管理本机后台服务和开机自启
     Service {
         #[command(subcommand)]
         action: ServiceAction,
@@ -265,20 +267,6 @@ enum TransferAction {
     },
     /// 清除所有已完成的传输记录
     Clear,
-}
-
-#[derive(Subcommand)]
-enum ServiceAction {
-    /// 安装或更新
-    Install,
-    /// 移除，所有目录都不再同步
-    Uninstall,
-    /// 旧版安装的 Windows 计划任务运行的命令：保持 `gitsync watch` 运行。
-    #[command(hide = true)]
-    Run {
-        #[arg(long, value_name = "文件")]
-        log_file: PathBuf,
-    },
 }
 
 fn main() -> ExitCode {
@@ -409,12 +397,7 @@ fn run() -> Result<()> {
             }
             return daemon::run(log_file.is_some());
         }
-        Command::Service {
-            action: ServiceAction::Uninstall,
-        } => return uninstall(),
-        Command::Service {
-            action: ServiceAction::Install,
-        } => return install_service(),
+        Command::Service { action } => return action.execute(&cli.dir),
         Command::Address { args } => {
             let (ip, machine) = args.split_last().context("缺少 IP")?;
             let ip: IpAddr = ip.parse().ok().with_context(|| format!("IP {ip:?} 无效"))?;
@@ -470,10 +453,6 @@ fn run() -> Result<()> {
             until_stdin_closes, ..
         } => watch::watch(&git, &machine_id, &config, until_stdin_closes)?,
         Command::Fetch { peer } => fetch(&git, &machine_id, &config, peer.as_deref())?,
-        Command::Service { action } => match action {
-            ServiceAction::Run { log_file } => gitsync::service::supervise(&git, &log_file)?,
-            ServiceAction::Install | ServiceAction::Uninstall => unreachable!("handled above"),
-        },
         Command::Resolve { take, keep_mine } => {
             resolve(&git, &machine_id, &config, take, keep_mine)?
         }
@@ -510,6 +489,7 @@ fn run() -> Result<()> {
         | Command::Unlink { .. }
         | Command::Update { .. }
         | Command::Daemon { .. }
+        | Command::Service { .. }
         | Command::Unpair { .. }
         | Command::Transfer { .. } => {
             unreachable!("handled above")
@@ -703,57 +683,6 @@ fn fetch(git: &Git, machine_id: &str, config: &Config, only: Option<&str>) -> Re
     Ok(())
 }
 
-/// 安装或更新本机的后台服务，并启动它。
-fn install_service() -> Result<()> {
-    // 旧版为每个仓库单独安装服务：移除它们，改由后台服务同步。
-    for repo in gitsync::repos::list()?
-        .iter()
-        .filter(|repo| Path::new(repo).is_dir())
-    {
-        let git = Git::new(repo);
-        let Ok(path) = folder_path(&git) else {
-            continue;
-        };
-        if Service::remove_legacy(&git)? {
-            Folders::update(|folders| folders.entry(&path).enabled = true)?;
-            ui::done(&format!("已移除旧版服务：{path}"));
-        }
-    }
-
-    let service = Service::machine()?;
-    let word = if service.installed()? {
-        "更新"
-    } else {
-        "安装"
-    };
-    service.install()?;
-    ui::done(&format!(
-        "后台服务已{word}，{}时自动启动",
-        service.manager.starts_at()
-    ));
-    if let Some(note) = service.note() {
-        ui::note(&note);
-    }
-    if Folders::load()?
-        .folders
-        .iter()
-        .any(|f| f.enabled && gitsync::service::needs_folder_permission(&f.path))
-    {
-        ui::note("如果 macOS 弹窗询问文件夹权限，请点“允许”，否则无法同步");
-    }
-    if cfg!(windows) && word == "安装" {
-        ui::note("请在管理员 PowerShell 中放行防火墙（只需一次）：");
-        println!(
-            "  {}",
-            cyan(&format!(
-                "netsh advfirewall firewall add rule name=\"gitsync\" dir=in action=allow program=\"{}\" protocol=TCP",
-                service.exe.display()
-            ))
-        );
-    }
-    Ok(())
-}
-
 /// `gitsync update`
 fn update_program(only_check: bool) -> Result<()> {
     let latest = update::check()?;
@@ -777,33 +706,6 @@ fn update_program(only_check: bool) -> Result<()> {
         if !status.is_ok_and(|status| status.success()) {
             bail!("程序已更新，但后台服务没有重新启动，请运行 gitsync service install");
         }
-    }
-    Ok(())
-}
-
-fn uninstall() -> Result<()> {
-    let service = Service::machine()?;
-    if !service.installed()? {
-        bail!("后台服务未安装");
-    }
-    service.uninstall()?;
-    ui::done("后台服务已移除，所有目录停止同步");
-    Ok(())
-}
-
-/// 确保后台服务在运行，并且与本程序是同一个版本。
-fn ensure_daemon() -> Result<()> {
-    if daemon::is_running()? && daemon::running_version().as_deref() == Some(VERSION) {
-        return Ok(());
-    }
-    install_service()?;
-    // 等它真正运行：否则接着启动下一个目录时，会以为它没有运行而重新安装。
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let ready = || -> Result<bool> {
-        Ok(daemon::is_running()? && daemon::running_version().as_deref() == Some(VERSION))
-    };
-    while !ready()? && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
     }
     Ok(())
 }

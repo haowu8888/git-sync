@@ -26,6 +26,8 @@ use crate::lock::ProcessLock;
 use crate::log_file::open_append;
 use crate::text::{exit_text, io_text};
 
+mod startup;
+
 /// 由什么来运行服务：init 系统或服务管理器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Manager {
@@ -303,6 +305,10 @@ impl Service {
 
     /// 计划任务（Windows），用户为 `user`（`DOMAIN\name`）。
     pub fn windows_task_xml(&self, user: &str) -> String {
+        self.task_xml(user, true)
+    }
+
+    fn task_xml(&self, user: &str, autostart: bool) -> String {
         let mut args = format!(
             "--headless {}",
             windows_quote(&self.exe.display().to_string())
@@ -311,18 +317,21 @@ impl Service {
             args.push(' ');
             args.push_str(&windows_quote(arg));
         }
+        let trigger = if autostart {
+            format!(
+                "<LogonTrigger><Enabled>true</Enabled><UserId>{}</UserId></LogonTrigger>",
+                xml(user)
+            )
+        } else {
+            String::new()
+        };
         format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>gitsync: keep git repos in sync. Written by `gitsync service install`; remove with `gitsync service uninstall`.</Description>
   </RegistrationInfo>
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-      <UserId>{user}</UserId>
-    </LogonTrigger>
-  </Triggers>
+  <Triggers>{trigger}</Triggers>
   <Principals>
     <Principal id="Author">
       <UserId>{user}</UserId>
@@ -367,104 +376,6 @@ impl Service {
         )
     }
 
-    /// 安装服务并立即启动。
-    pub fn install(&self) -> Result<()> {
-        match self.manager {
-            Manager::TaskScheduler => {
-                // 可能有旧版本正在运行：像 systemd 那样替换它。
-                if self.installed()? {
-                    self.stop()?;
-                }
-                let xml = self.windows_task_xml(&windows_user()?);
-                // schtasks 以 UTF-16（带字节顺序标记）读取任务 XML。
-                let mut bytes = vec![0xFF, 0xFE];
-                bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
-                let file = env::temp_dir().join(format!("{}.xml", self.name));
-                fs::write(&file, bytes).with_context(|| format!("写入 {} 失败", file.display()))?;
-                let created = run(
-                    "schtasks",
-                    &[
-                        "/Create",
-                        "/TN",
-                        &self.name,
-                        "/XML",
-                        &path_str(&file)?,
-                        "/F",
-                    ],
-                );
-                let _ = fs::remove_file(&file);
-                created?;
-                run("schtasks", &["/Run", "/TN", &self.name])?;
-            }
-            Manager::Launchd => {
-                let plist = self.launchd_plist_path()?;
-                write_file(&plist, &self.launchd_plist())?;
-                let _ = self.launchd_bootout();
-                run(
-                    "launchctl",
-                    &["bootstrap", &launchd_domain()?, &path_str(&plist)?],
-                )?;
-            }
-            Manager::Systemd => {
-                write_file(&self.systemd_unit_path()?, &self.systemd_unit())?;
-                run("systemctl", &["--user", "daemon-reload"])?;
-                run("systemctl", &["--user", "enable", &self.unit()])?;
-                // 启动服务；如果已在运行则重启，以使用新的 unit 文件、
-                // 程序或配置。
-                run("systemctl", &["--user", "restart", &self.unit()])?;
-            }
-            Manager::OpenRc => {
-                let help = output("rc-service", &["--help"])?;
-                if !String::from_utf8_lossy(&help.stdout).contains("--user") {
-                    bail!(
-                        "此 OpenRC 早于 0.60，缺少后台服务需要的用户服务功能；请在自己的启动脚本中运行 `gitsync watch`"
-                    );
-                }
-                let script = self.openrc_script_path()?;
-                write_file(&script, &self.openrc_script())?;
-                make_executable(&script)?;
-                // 相当于 `rc-update --user add` 所做的事，但那个命令还需要
-                // 用户会话；OpenRC 会在第一次会话时创建 runlevel 目录。
-                let link = self.openrc_runlevel_link()?;
-                let runlevel = link.parent().unwrap();
-                fs::create_dir_all(runlevel)
-                    .with_context(|| format!("创建 {} 失败", runlevel.display()))?;
-                if !exists(&link) {
-                    symlink(&script, &link)?;
-                }
-                if openrc_session_running() {
-                    // 启动服务；已在运行则重启，以使用新的脚本或程序。
-                    rc_service(&[&self.name, "restart"])?;
-                }
-            }
-            Manager::Runit => {
-                let running = self.state()?.running;
-                let dir = self.runit_dir()?;
-                for (file, text) in [
-                    ("run", self.runit_run()),
-                    ("finish", Self::runit_finish().into()),
-                ] {
-                    write_file(&dir.join(file), &text)?;
-                    make_executable(&dir.join(file))?;
-                }
-                let svdir = runit_svdir()?;
-                fs::create_dir_all(&svdir)
-                    .with_context(|| format!("创建 {} 失败", svdir.display()))?;
-                let link = self.runit_link()?;
-                if !exists(&link) {
-                    symlink(&dir, &link)?;
-                }
-                if runsvdir_running(&svdir) {
-                    // runsvdir 每 5 秒查找一次新服务。
-                    wait_for(&dir.join("supervise/ok"), Duration::from_secs(10))?;
-                    let action = if running { "restart" } else { "up" };
-                    run("sv", &[action, &path_str(&link)?])?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// 停止并移除服务。
     pub fn uninstall(&self) -> Result<()> {
         match self.manager {
@@ -474,7 +385,7 @@ impl Service {
             }
             Manager::Launchd => {
                 let _ = self.launchd_bootout();
-                remove(&self.launchd_plist_path()?)?;
+                remove(&self.current_plist()?)?;
             }
             Manager::Systemd => {
                 run("systemctl", &["--user", "disable", "--now", &self.unit()])?;
@@ -511,7 +422,7 @@ impl Service {
         Ok(())
     }
 
-    /// 启动已安装的服务（直到下次停止；每次登录时也会启动）。
+    /// 启动已安装的服务，不改变启动方式。
     pub fn start(&self) -> Result<()> {
         match self.manager {
             Manager::TaskScheduler => {
@@ -523,7 +434,7 @@ impl Service {
                     &[
                         "bootstrap",
                         &launchd_domain()?,
-                        &path_str(&self.launchd_plist_path()?)?,
+                        &path_str(&self.current_plist()?)?,
                     ],
                 )?;
             }
@@ -542,7 +453,7 @@ impl Service {
         Ok(())
     }
 
-    /// 停止服务，直到执行 `start` 或下次登录。
+    /// 停止服务，保留自启设置。
     pub fn stop(&self) -> Result<()> {
         match self.manager {
             Manager::TaskScheduler => {
@@ -587,7 +498,7 @@ impl Service {
             Manager::TaskScheduler => output("schtasks", &["/Query", "/TN", &self.name])?
                 .status
                 .success(),
-            Manager::Launchd => self.launchd_plist_path()?.exists(),
+            Manager::Launchd => self.current_plist()?.try_exists()?,
             Manager::Systemd => self.systemd_unit_path()?.exists(),
             Manager::OpenRc => self.openrc_script_path()?.exists(),
             Manager::Runit => exists(&self.runit_link()?),
@@ -636,7 +547,7 @@ impl Service {
     pub fn location(&self) -> Result<String> {
         Ok(match self.manager {
             Manager::TaskScheduler => format!("任务计划程序中的任务 \\{}", self.name),
-            Manager::Launchd => self.launchd_plist_path()?.display().to_string(),
+            Manager::Launchd => self.current_plist()?.display().to_string(),
             Manager::Systemd => self.systemd_unit_path()?.display().to_string(),
             Manager::OpenRc => self.openrc_script_path()?.display().to_string(),
             Manager::Runit => format!(
@@ -1267,6 +1178,21 @@ mod tests {
         ), "{xml}");
         assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+    }
+
+    #[test]
+    fn windows_manual_task_keeps_on_demand_start() {
+        let svc = service("demo", "gitsync.exe", None);
+        let manual = svc.task_xml("user", false);
+        assert!(!startup::task_autostart(manual.as_bytes()).unwrap());
+        assert!(manual.contains("<AllowStartOnDemand>true</AllowStartOnDemand>"));
+        assert!(!manual.contains("<LogonTrigger>"));
+        let login = svc.windows_task_xml("user");
+        let bytes: Vec<u8> = login.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(startup::task_autostart(&bytes).unwrap());
+        let disabled = login.replacen("<Enabled>true", "<Enabled>false", 1);
+        assert!(!startup::task_autostart(disabled.as_bytes()).unwrap());
+        assert!(startup::task_autostart(b"invalid").is_err());
     }
 
     #[test]
