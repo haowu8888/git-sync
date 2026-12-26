@@ -1,8 +1,58 @@
 package transfer
 
 import (
+	"os"
+	"sync"
 	"testing"
 )
+
+func TestPauseOnceWhileProgressArrives(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	mgr := New(nil)
+	act := &activeSend{stdin: writer}
+	mgr.register(act, TransferRecord{ID: "live", Direction: "send", Status: "running"})
+	mgr.updateSend(act, cliEvent{Event: "preparing", ID: "live", Stage: "等待接收端确认清单和断点"})
+	if mgr.State().Transfers[0].Stage == "" {
+		t.Fatal("missing preparation stage")
+	}
+	var clicks sync.WaitGroup
+	for range 8 {
+		clicks.Add(1)
+		go func() {
+			defer clicks.Done()
+			if err := mgr.Pause("live"); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	clicks.Wait()
+	mgr.updateSend(act, cliEvent{Event: "progress", ID: "live", TransferredBytes: 42})
+	got := mgr.State().Transfers[0]
+	if got.Status != "pausing" || got.TransferredBytes != 42 || got.Stage != "" {
+		t.Fatalf("during pause: %+v", got)
+	}
+	mgr.updateSend(act, cliEvent{Event: "paused", Transfer: &cliRecord{ID: "live", Direction: "send", Status: "paused", TransferredBytes: 42}})
+	if got := mgr.State().Transfers[0]; got.Status != "paused" || got.Error != "" {
+		t.Fatalf("after pause: %+v", got)
+	}
+}
+
+func TestOldProcessCannotRemoveResumedTransfer(t *testing.T) {
+	mgr := New(nil)
+	old, current := &activeSend{}, &activeSend{}
+	record := TransferRecord{ID: "live", Direction: "send", Status: "running"}
+	mgr.register(old, record)
+	mgr.updateSend(old, cliEvent{Event: "paused", Transfer: &cliRecord{ID: "live", Direction: "send", Status: "paused"}})
+	mgr.register(current, record)
+	mgr.updateSend(old, cliEvent{Event: "error", Error: "old process exited"})
+	if got := mgr.State().Transfers[0]; got.Status != "running" || got.Error != "" {
+		t.Fatalf("resumed transfer: %+v", got)
+	}
+}
 
 func TestSnapshotMergesActiveAndSortsRunningFirst(t *testing.T) {
 	mgr := New(nil)

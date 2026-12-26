@@ -1,144 +1,40 @@
 // 文件传输面板：选择已配对机器，拖拽或选择多个文件/文件夹发送，支持断点续传与自动保存目录管理。
 
 import {
-  ArrowDownLeftIcon,
-  ArrowUpRightIcon,
   CircleAlertIcon,
   FilePlus2Icon,
   FolderIcon,
-  FolderOpenIcon,
   FolderUpIcon,
-  PauseIcon,
-  PlayIcon,
-  RotateCwIcon,
-  Trash2Icon,
   UploadCloudIcon,
 } from 'lucide-react'
-import { onFileDrop } from 'mygo-runtime'
-import { useEffect, useState } from 'react'
-import type { ComponentProps } from 'react'
+import { useState } from 'react'
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
-import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs'
-import { toastManager } from '@/components/ui/toast'
-import { Tooltip, TooltipPopup, TooltipTrigger } from '@/components/ui/tooltip'
 import { inMyGo } from '@/lib/env'
-import { fromNow } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { Transfer, Windows } from '@/mygo'
-import { errorText } from '@/stores/gitsync'
 import type { Machine } from '@/stores/gitsync'
 import { useTransferStore } from '@/stores/transfer'
-import type { TransferRecord } from '@/stores/transfer'
 
-const STATUS_META: Record<string, { label: string, variant: ComponentProps<typeof Badge>['variant'] }> = {
-  running: { label: '传输中', variant: 'info' },
-  paused: { label: '已暂停', variant: 'warning' },
-  completed: { label: '已完成', variant: 'success' },
-  failed: { label: '失败', variant: 'error' },
-}
-
-function reportError(title: string) {
-  return (err: unknown) => toastManager.add({
-    type: 'error',
-    title,
-    description: <span className="whitespace-pre-line">{errorText(err)}</span>,
-  })
-}
-
-function formatBytes(bytes: number) {
-  if (bytes >= 1024 * 1024 * 1024)
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
-  if (bytes >= 1024 * 1024)
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  if (bytes >= 1024)
-    return `${(bytes / 1024).toFixed(1)} KB`
-  return `${bytes} B`
-}
-
-function formatSpeed(bps?: number) {
-  if (!bps || bps <= 0)
-    return ''
-  return `${formatBytes(bps)}/s`
-}
+import { reportError } from './transfer-error'
+import { TransferRow } from './transfer-row'
+import { useTransferDrop } from './use-transfer-drop'
 
 export function TransferPanel({ paired }: { paired: Machine[] }) {
   const transferState = useTransferStore(s => s.state)
-  const send = useTransferStore(s => s.send)
+  const preparing = useTransferStore(s => s.preparing)
   const setConfig = useTransferStore(s => s.setConfig)
   const clearCompleted = useTransferStore(s => s.clearCompleted)
 
   const [selectedPeer, setSelectedPeer] = useState<string>('')
-  const [dragging, setDragging] = useState(false)
   const [picking, setPicking] = useState(false)
 
   const target = paired.find(m => m.name === selectedPeer) ?? paired[0]
 
-  const startSend = (paths: string[]) => {
-    if (!target || paths.length === 0)
-      return
-    if (!target.ip) {
-      toastManager.add({
-        type: 'warning',
-        title: `未设置 ${target.name} 的 IP`,
-        description: `请先在终端运行 gitsync address ${target.name} <Tailscale IP>`,
-      })
-      return
-    }
-    send(target.name, paths).catch(reportError(`发送到 ${target.name} 失败`))
-  }
-
-  // 订阅原生文件拖放（mygo-runtime 提供真实绝对路径，支持多文件与整个文件夹）。
-  useEffect(() => {
-    if (!inMyGo)
-      return
-    return onFileDrop(({ paths }) => {
-      setDragging(false)
-      if (paths.length > 0 && target) {
-        if (!target.ip) {
-          toastManager.add({
-            type: 'warning',
-            title: `未设置 ${target.name} 的 IP`,
-            description: `请先在终端运行 gitsync address ${target.name} <Tailscale IP>`,
-          })
-          return
-        }
-        send(target.name, paths).catch(reportError(`发送到 ${target.name} 失败`))
-      }
-    })
-  }, [send, target])
-
-  // 用 DOM drag 事件显示拖放高亮状态（不调用 preventDefault 以免拦截原生 OnFileDrop）。
-  useEffect(() => {
-    let depth = 0
-    const onEnter = (e: DragEvent) => {
-      if (e.dataTransfer?.types.includes('Files')) {
-        depth += 1
-        setDragging(true)
-      }
-    }
-    const onLeave = () => {
-      depth = Math.max(0, depth - 1)
-      if (depth === 0)
-        setDragging(false)
-    }
-    const onDrop = () => {
-      depth = 0
-      setDragging(false)
-    }
-    addEventListener('dragenter', onEnter)
-    addEventListener('dragleave', onLeave)
-    addEventListener('drop', onDrop)
-    return () => {
-      removeEventListener('dragenter', onEnter)
-      removeEventListener('dragleave', onLeave)
-      removeEventListener('drop', onDrop)
-    }
-  }, [])
+  const { dragging, startSend } = useTransferDrop(target)
 
   if (transferState && !transferState.supported) {
     return (
@@ -336,6 +232,10 @@ export function TransferPanel({ paired }: { paired: Machine[] }) {
         </div>
       </div>
 
+      {preparing > 0 && transfers.length > 0 && (
+        <p role="status" className="text-muted-foreground text-sm">正在扫描文件并准备传输…</p>
+      )}
+
       {/* 传输队列与历史记录 */}
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between">
@@ -358,7 +258,9 @@ export function TransferPanel({ paired }: { paired: Machine[] }) {
         {transfers.length === 0
           ? (
               <div className="rounded-xl border border-dashed py-10 text-center text-muted-foreground text-sm">
-                暂无传输记录，拖入文件或点击上方按钮开始发送
+                {preparing > 0
+                  ? '正在统计文件数量和大小'
+                  : '暂无传输记录，拖入文件或点击上方按钮开始发送'}
               </div>
             )
           : (
@@ -370,164 +272,5 @@ export function TransferPanel({ paired }: { paired: Machine[] }) {
             )}
       </div>
     </div>
-  )
-}
-
-function TransferRow({ record }: { record: TransferRecord }) {
-  const pause = useTransferStore(s => s.pause)
-  const resume = useTransferStore(s => s.resume)
-  const send = useTransferStore(s => s.send)
-  const remove = useTransferStore(s => s.remove)
-
-  const isSend = record.direction === 'send'
-  const isRunning = record.status === 'running'
-  const canResume = isSend && (record.status === 'paused' || record.status === 'failed') && record.sourcePaths.length > 0
-  const canResend = isSend && record.status === 'completed' && record.sourcePaths.length > 0
-  const revealTarget = !isSend && record.status === 'completed'
-    ? (record.savedPaths[0] ?? record.saveDir ?? '')
-    : ''
-
-  const percent = record.totalBytes > 0
-    ? Math.min(100, Math.round((record.transferredBytes / record.totalBytes) * 100))
-    : record.status === 'completed'
-      ? 100
-      : 0
-
-  const statusMeta = STATUS_META[record.status] ?? { label: record.status, variant: 'secondary' as const }
-  const speed = formatSpeed(record.speedBps)
-
-  return (
-    <div className="flex flex-col gap-2 px-4 py-3">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-start gap-2.5">
-          <span
-            aria-hidden="true"
-            className={cn(
-              'mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg border bg-muted/40',
-              isSend ? 'text-primary' : 'text-emerald-600 dark:text-emerald-400',
-            )}
-          >
-            {isSend
-              ? <ArrowUpRightIcon className="size-4" />
-              : <ArrowDownLeftIcon className="size-4" />}
-          </span>
-          <div className="flex min-w-0 flex-col gap-0.5">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="truncate font-medium text-sm" title={record.title}>
-                {record.title}
-              </span>
-              <Badge variant={statusMeta.variant} className="shrink-0">
-                {statusMeta.label}
-              </Badge>
-            </div>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-muted-foreground text-xs tabular-nums">
-              <span>{`${isSend ? '发给' : '来自'} ${record.peer}`}</span>
-              <span>·</span>
-              <span>
-                {record.totalFiles > 1
-                  ? `${record.completedFiles}/${record.totalFiles} 个文件`
-                  : `${record.totalFiles} 个文件`}
-              </span>
-              <span>·</span>
-              <span>
-                {record.status === 'completed'
-                  ? formatBytes(record.totalBytes)
-                  : `${formatBytes(record.transferredBytes)} / ${formatBytes(record.totalBytes)}`}
-              </span>
-              {isRunning && speed && (
-                <>
-                  <span>·</span>
-                  <span className="text-foreground">{speed}</span>
-                </>
-              )}
-              {!isRunning && record.updatedAt > 0 && (
-                <>
-                  <span>·</span>
-                  <span>{fromNow(new Date(record.updatedAt * 1000).toISOString())}</span>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1">
-          {isRunning && isSend && (
-            <ActionButton
-              label="暂停传输（保留断点）"
-              onClick={() => pause(record.id).catch(reportError('暂停失败'))}
-            >
-              <PauseIcon aria-hidden="true" />
-            </ActionButton>
-          )}
-          {canResume && (
-            <ActionButton
-              label="继续传输（断点续传）"
-              onClick={() => resume(record.id).catch(reportError('继续传输失败'))}
-            >
-              <PlayIcon aria-hidden="true" />
-            </ActionButton>
-          )}
-          {canResend && (
-            <ActionButton
-              label="再次发送"
-              onClick={() => send(record.peer, record.sourcePaths).catch(reportError('再次发送失败'))}
-            >
-              <RotateCwIcon aria-hidden="true" />
-            </ActionButton>
-          )}
-          {revealTarget && (
-            <ActionButton
-              label="在文件夹中显示"
-              onClick={() => {
-                if (!inMyGo)
-                  return
-                if (record.savedPaths.length > 0)
-                  Transfer.revealPath(record.savedPaths[0]!).catch(reportError('打开位置失败'))
-                else if (record.saveDir)
-                  Transfer.openPath(record.saveDir).catch(reportError('打开目录失败'))
-              }}
-            >
-              <FolderOpenIcon aria-hidden="true" />
-            </ActionButton>
-          )}
-          {!isRunning && (
-            <ActionButton
-              label="移除记录"
-              onClick={() => remove(record.id).catch(reportError('移除记录失败'))}
-            >
-              <Trash2Icon aria-hidden="true" />
-            </ActionButton>
-          )}
-        </div>
-      </div>
-
-      {record.status !== 'completed' && (
-        <div className="flex flex-col gap-1 pl-9.5">
-          <div className="flex items-center gap-2">
-            <Progress value={percent} className="flex-1" />
-            <span className="w-9 text-right text-muted-foreground text-xs tabular-nums">{`${percent}%`}</span>
-          </div>
-          {record.currentFile && (
-            <span className="truncate text-muted-foreground text-xs" title={record.currentFile}>
-              {record.currentFile}
-            </span>
-          )}
-          {record.error && (
-            <span className="text-destructive text-xs">{record.error}</span>
-          )}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function ActionButton({ label, children, onClick }: { label: string, children: React.ReactNode, onClick: () => void }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger render={<Button type="button" variant="ghost" size="icon-sm" aria-label={label} onClick={onClick} />}>
-        {children}
-      </TooltipTrigger>
-      <TooltipPopup>{label}</TooltipPopup>
-    </Tooltip>
   )
 }

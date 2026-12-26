@@ -2,9 +2,8 @@
 //! 断点续传（含前缀校验与源文件变更回退）以及关闭接收拦截。
 
 use std::fs;
-use std::io::Write;
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -121,7 +120,10 @@ fn output_text(out: &Output) -> String {
 
 fn send_to(sender: &Machine, receiver: &Machine, args: &[&str]) -> Output {
     let mut cmd = sender.cmd(args);
-    cmd.env("GITSYNC_PEER_CONTROL_PORT", receiver.control_port.to_string());
+    cmd.env(
+        "GITSYNC_PEER_CONTROL_PORT",
+        receiver.control_port.to_string(),
+    );
     cmd.output().unwrap()
 }
 
@@ -244,7 +246,10 @@ fn resume_skips_completed_and_partial_prefix_bytes() {
     fs::create_dir_all(data_dir.join("bundle")).unwrap();
 
     // 01-first.bin 写入前 100 KiB，02-second.bin 写入被篡改的假前缀（测试前缀不匹配时自动回退重传）。
-    write_bytes(&data_dir.join("bundle/01-first.bin"), &big_data[..100 * 1024]);
+    write_bytes(
+        &data_dir.join("bundle/01-first.bin"),
+        &big_data[..100 * 1024],
+    );
     let mut bad_prefix = vec![0xFFu8; 50 * 1024];
     bad_prefix[0] = 0x00;
     write_bytes(&data_dir.join("bundle/02-second.bin"), &bad_prefix);
@@ -268,102 +273,20 @@ fn resume_skips_completed_and_partial_prefix_bytes() {
 
     // 校验两个文件最终字节完全一致（01 从 100 KiB 续传，02 因前缀不匹配回退从 0 重传）。
     let rx_root = receiver.receive_dir.path();
-    assert_eq!(fs::read(rx_root.join("bundle/01-first.bin")).unwrap(), big_data);
-    assert_eq!(fs::read(rx_root.join("bundle/02-second.bin")).unwrap(), big_data);
+    assert_eq!(
+        fs::read(rx_root.join("bundle/01-first.bin")).unwrap(),
+        big_data
+    );
+    assert_eq!(
+        fs::read(rx_root.join("bundle/02-second.bin")).unwrap(),
+        big_data
+    );
     // 完成后暂存目录应被清理。
     assert!(!staging.exists());
 }
 
-#[test]
-fn graceful_pause_via_stdin_close_and_resume() {
-    let sender = Machine::new();
-    let receiver = Machine::new();
-    sender.trust_with_ip("rx", &receiver);
-    receiver.trust_with_ip("tx", &sender);
-    let _daemon = receiver.start_daemon();
+#[path = "transfer/pause.rs"]
+mod pause;
 
-    let src = TempDir::new().unwrap();
-    let file_path = src.path().join("payload.bin");
-    // 写一个足够大的文件，在连接建立前就关闭 stdin 触发暂停。
-    let mut f = fs::File::create(&file_path).unwrap();
-    f.write_all(&vec![0x42; 64 * 1024]).unwrap();
-
-    let mut child = sender
-        .cmd(&[
-            "--machine-id",
-            "tx",
-            "transfer",
-            "send",
-            "rx",
-            "--json",
-            "--until-stdin-closes",
-            file_path.to_str().unwrap(),
-        ])
-        .env("GITSYNC_PEER_CONTROL_PORT", receiver.control_port.to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // 立即关闭 stdin 触发优雅暂停。
-    drop(child.stdin.take());
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{}", output_text(&out));
-
-    let list = sender.transfer_list();
-    assert_eq!(list.transfers.len(), 1);
-    let id = list.transfers[0].id.clone();
-    // 若在关闭前已完成或已暂停都合法；如果已暂停，再用 --resume 续传并验证成功。
-    if list.transfers[0].status == TransferStatus::Paused {
-        let out2 = send_to(
-            &sender,
-            &receiver,
-            &[
-                "--machine-id",
-                "tx",
-                "transfer",
-                "send",
-                "rx",
-                "--resume",
-                &id,
-                file_path.to_str().unwrap(),
-            ],
-        );
-        assert!(out2.status.success(), "{}", output_text(&out2));
-    }
-    assert_eq!(
-        fs::read(receiver.receive_dir.path().join("payload.bin")).unwrap(),
-        vec![0x42; 64 * 1024]
-    );
-}
-
-#[test]
-fn disabled_receiver_rejects_transfer() {
-    let sender = Machine::new();
-    let receiver = Machine::new();
-    sender.trust_with_ip("rx", &receiver);
-    receiver.trust_with_ip("tx", &sender);
-
-    let cfg = receiver.run(&["transfer", "config", "--enabled", "false"]);
-    assert!(cfg.status.success(), "{}", output_text(&cfg));
-    let _daemon = receiver.start_daemon();
-
-    let src = TempDir::new().unwrap();
-    let file_path: PathBuf = src.path().join("hello.txt");
-    write_bytes(&file_path, b"nope");
-
-    let out = send_to(
-        &sender,
-        &receiver,
-        &[
-            "--machine-id",
-            "tx",
-            "transfer",
-            "send",
-            "rx",
-            file_path.to_str().unwrap(),
-        ],
-    );
-    assert!(!out.status.success());
-    assert!(output_text(&out).contains("已关闭文件接收"));
-}
+#[path = "transfer/batch.rs"]
+mod batch;

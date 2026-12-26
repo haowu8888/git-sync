@@ -67,6 +67,7 @@ export interface TransferRecord {
   direction: string;
   peer: string;
   status: string;
+  stage?: string;
   title: string;
   items: TransferItem[];
   sourcePaths: string[];

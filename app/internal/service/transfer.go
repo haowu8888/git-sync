@@ -27,7 +27,7 @@ func (t Transfer) Refresh(ctx context.Context) (transfer.TransferState, error) {
 
 // Send 发送一个或多个文件/文件夹到目标机器；resumeID 非空时继续之前的断点。
 func (t Transfer) Send(ctx context.Context, peer string, paths []string, resumeID string) (string, error) {
-	return t.mgr.Send(ctx, peer, paths, resumeID)
+	return t.mgr.Send(ctx, transfer.SendRequest{Peer: peer, Paths: paths, ResumeID: resumeID})
 }
 
 // Pause 暂停一个正在进行的发送任务，保留已传输部分以便续传。

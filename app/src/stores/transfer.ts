@@ -10,6 +10,7 @@ export type { TransferConfig, TransferItem, TransferRecord, TransferState }
 
 interface TransferStore {
   state?: TransferState
+  preparing: number
   subscribe: () => () => void
   refresh: () => Promise<void>
   send: (peer: string, paths: string[], resumeID?: string) => Promise<string>
@@ -92,6 +93,7 @@ function devSample(): TransferState {
 }
 
 export const useTransferStore = create<TransferStore>()(set => ({
+  preparing: 0,
   state: undefined,
   subscribe: () => {
     if (!inMyGo) {
@@ -124,7 +126,12 @@ export const useTransferStore = create<TransferStore>()(set => ({
   send: async (peer, paths, resumeID = '') => {
     if (!inMyGo)
       return ''
-    return Transfer.send(peer, paths, resumeID)
+    set(store => ({ preparing: store.preparing + 1 }))
+    try {
+      return await Transfer.send(peer, paths, resumeID)
+    } finally {
+      set(store => ({ preparing: store.preparing - 1 }))
+    }
   },
   pause: async id => {
     if (!inMyGo)
@@ -134,7 +141,12 @@ export const useTransferStore = create<TransferStore>()(set => ({
   resume: async id => {
     if (!inMyGo)
       return ''
-    return Transfer.resume(id)
+    set(store => ({ preparing: store.preparing + 1 }))
+    try {
+      return await Transfer.resume(id)
+    } finally {
+      set(store => ({ preparing: store.preparing - 1 }))
+    }
   },
   remove: async id => {
     if (!inMyGo)

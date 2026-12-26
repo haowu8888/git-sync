@@ -3,13 +3,10 @@
 package transfer
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -28,56 +25,6 @@ const (
 	idlePollInterval = 5 * time.Second
 	busyPollInterval = 1500 * time.Millisecond
 )
-
-// TransferConfig 是文件接收的配置。
-type TransferConfig struct {
-	ReceiveDir string `json:"receiveDir"`
-	Enabled    bool   `json:"enabled"`
-}
-
-// TransferItem 是顶层发送/接收项的摘要。
-type TransferItem struct {
-	Name  string `json:"name"`
-	IsDir bool   `json:"isDir"`
-	Size  uint64 `json:"size"`
-}
-
-// TransferRecord 是一条传输记录（发送或接收）。
-type TransferRecord struct {
-	ID               string         `json:"id"`
-	Direction        string         `json:"direction"`
-	Peer             string         `json:"peer"`
-	Status           string         `json:"status"`
-	Title            string         `json:"title"`
-	Items            []TransferItem `json:"items"`
-	SourcePaths      []string       `json:"sourcePaths"`
-	SaveDir          string         `json:"saveDir,omitempty"`
-	SavedPaths       []string       `json:"savedPaths"`
-	TotalFiles       uint64         `json:"totalFiles"`
-	CompletedFiles   uint64         `json:"completedFiles"`
-	TotalBytes       uint64         `json:"totalBytes"`
-	TransferredBytes uint64         `json:"transferredBytes"`
-	CurrentFile      string         `json:"currentFile,omitempty"`
-	SpeedBps         uint64         `json:"speedBps,omitempty"`
-	CreatedAt        uint64         `json:"createdAt"`
-	UpdatedAt        uint64         `json:"updatedAt"`
-	Error            string         `json:"error,omitempty"`
-}
-
-// TransferState 是前端展示所需的完整传输状态。
-type TransferState struct {
-	// Supported 为 false 表示未安装 gitsync 或版本不支持 transfer 子命令。
-	Supported bool             `json:"supported"`
-	Config    TransferConfig   `json:"config"`
-	Transfers []TransferRecord `json:"transfers"`
-	Error     string           `json:"error,omitempty"`
-}
-
-type activeSend struct {
-	stdin  io.WriteCloser
-	cancel context.CancelFunc
-	record TransferRecord
-}
 
 // Manager 持有实时传输状态、活跃发送进程与历史记录，可并发使用。
 type Manager struct {
@@ -178,10 +125,7 @@ func (m *Manager) Refresh(ctx context.Context) (TransferState, error) {
 	m.mu.Lock()
 	m.supported = true
 	m.lastErr = ""
-	m.config = TransferConfig{
-		ReceiveDir: raw.Config.ReceiveDir,
-		Enabled:    raw.Config.Enabled,
-	}
+	m.config = TransferConfig(raw.Config)
 	for _, rec := range records {
 		if rec.Direction == "receive" && rec.Status == "completed" {
 			if m.initialized && !m.seenReceived[rec.ID] {
@@ -200,224 +144,6 @@ func (m *Manager) Refresh(ctx context.Context) (TransferState, error) {
 	}
 	m.emit(snap)
 	return snap, nil
-}
-
-// Send 启动一个发送任务（支持多文件、文件夹及指定 resumeID 断点续传）。
-func (m *Manager) Send(ctx context.Context, peer string, paths []string, resumeID string) (string, error) {
-	if strings.TrimSpace(peer) == "" {
-		return "", errors.New("请先选择目标电脑")
-	}
-	if len(paths) == 0 {
-		return "", errors.New("请至少选择一个文件或文件夹")
-	}
-	program, err := gitsync.Program()
-	if err != nil {
-		return "", errors.New("没有找到 gitsync")
-	}
-
-	args := []string{"transfer", "send", peer, "--json", "--until-stdin-closes"}
-	if resumeID != "" {
-		args = append(args, "--resume", resumeID)
-	}
-	args = append(args, paths...)
-
-	// 使用独立生命周期，窗口切换或短请求返回不会中断正在发送的大文件。
-	sendCtx, cancel := context.WithCancel(context.Background())
-	cmd := gitsync.Command(sendCtx, program, args...)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		cancel()
-		return "", err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		return "", err
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Start(); err != nil {
-		cancel()
-		return "", fmt.Errorf("启动文件传输失败：%w", err)
-	}
-
-	started := make(chan startResult, 1)
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
-		defer cancel()
-		m.watchSend(cmd, stdin, stdout, &stderr, cancel, started)
-	}()
-
-	select {
-	case res := <-started:
-		return res.id, res.err
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
-}
-
-type startResult struct {
-	id  string
-	err error
-}
-
-func (m *Manager) watchSend(
-	cmd *exec.Cmd,
-	stdin io.WriteCloser,
-	stdout io.Reader,
-	stderr *bytes.Buffer,
-	cancel context.CancelFunc,
-	started chan<- startResult,
-) {
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-
-	var (
-		transferID string
-		notified   bool
-		lastErr    string
-	)
-	notifyStart := func(id string, err error) {
-		if notified {
-			return
-		}
-		notified = true
-		started <- startResult{id: id, err: err}
-	}
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var ev cliEvent
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			continue
-		}
-		switch ev.Event {
-		case "start":
-			if ev.Transfer != nil {
-				rec := ev.Transfer.toRecord()
-				transferID = rec.ID
-				m.mu.Lock()
-				m.active[transferID] = &activeSend{
-					stdin:  stdin,
-					cancel: cancel,
-					record: rec,
-				}
-				snap := m.snapshotLocked()
-				m.mu.Unlock()
-				notifyStart(transferID, nil)
-				m.emit(snap)
-			}
-		case "progress":
-			if ev.ID == "" {
-				continue
-			}
-			m.mu.Lock()
-			if act, ok := m.active[ev.ID]; ok {
-				act.record.TransferredBytes = ev.TransferredBytes
-				act.record.TotalBytes = ev.TotalBytes
-				act.record.CompletedFiles = ev.CompletedFiles
-				act.record.TotalFiles = ev.TotalFiles
-				act.record.CurrentFile = ev.CurrentFile
-				act.record.SpeedBps = ev.SpeedBps
-				act.record.UpdatedAt = uint64(time.Now().Unix())
-			}
-			snap := m.snapshotLocked()
-			m.mu.Unlock()
-			m.emit(snap)
-		case "paused", "done":
-			if ev.Transfer != nil {
-				rec := ev.Transfer.toRecord()
-				m.mu.Lock()
-				delete(m.active, rec.ID)
-				m.upsertRecordLocked(rec)
-				snap := m.snapshotLocked()
-				m.mu.Unlock()
-				notifyStart(rec.ID, nil)
-				m.emit(snap)
-			}
-		case "error":
-			lastErr = ev.Error
-			if ev.ID != "" {
-				m.mu.Lock()
-				if act, ok := m.active[ev.ID]; ok {
-					rec := act.record
-					rec.Status = "failed"
-					rec.Error = ev.Error
-					rec.CurrentFile = ""
-					rec.SpeedBps = 0
-					rec.UpdatedAt = uint64(time.Now().Unix())
-					delete(m.active, ev.ID)
-					m.upsertRecordLocked(rec)
-				}
-				snap := m.snapshotLocked()
-				m.mu.Unlock()
-				m.emit(snap)
-			}
-		}
-	}
-
-	err := cmd.Wait()
-	_ = stdin.Close()
-
-	if transferID != "" {
-		m.mu.Lock()
-		delete(m.active, transferID)
-		m.mu.Unlock()
-	}
-
-	if !notified {
-		msg := lastErr
-		if msg == "" {
-			msg = gitsync.FormatError(stderr.String())
-		}
-		if msg == "" && err != nil {
-			msg = err.Error()
-		}
-		if msg == "" {
-			msg = "发送失败"
-		}
-		notifyStart("", errors.New(msg))
-	}
-
-	// 结束后以磁盘记录为准同步一次。
-	_, _ = m.Refresh(context.Background())
-}
-
-// Pause 优雅暂停一个进行中的发送任务（关闭 stdin 让 gitsync 保存断点后退出）。
-func (m *Manager) Pause(id string) error {
-	m.mu.Lock()
-	act, ok := m.active[id]
-	m.mu.Unlock()
-	if !ok {
-		return nil
-	}
-	return act.stdin.Close()
-}
-
-// Resume 续传一个暂停或失败的发送任务。
-func (m *Manager) Resume(ctx context.Context, id string) (string, error) {
-	m.mu.Lock()
-	var target *TransferRecord
-	for i := range m.records {
-		if m.records[i].ID == id && m.records[i].Direction == "send" {
-			rec := m.records[i]
-			target = &rec
-			break
-		}
-	}
-	m.mu.Unlock()
-	if target == nil {
-		return "", errors.New("找不到可续传的发送记录")
-	}
-	if len(target.SourcePaths) == 0 {
-		return "", errors.New("该记录缺少本地文件路径，无法续传")
-	}
-	return m.Send(ctx, target.Peer, target.SourcePaths, target.ID)
 }
 
 // Remove 移除一条传输记录（未完成的接收会同时清理暂存目录）。
@@ -453,7 +179,7 @@ func (m *Manager) SetConfig(ctx context.Context, receiveDir string, enabled bool
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return TransferConfig{}, fmt.Errorf("无法解析传输配置：%w", err)
 	}
-	cfg := TransferConfig{ReceiveDir: raw.ReceiveDir, Enabled: raw.Enabled}
+	cfg := TransferConfig(raw)
 	m.mu.Lock()
 	m.config = cfg
 	snap := m.snapshotLocked()
@@ -465,13 +191,13 @@ func (m *Manager) SetConfig(ctx context.Context, receiveDir string, enabled bool
 // Shutdown 退出应用前优雅暂停正在进行的发送任务，保留断点。
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
-	active := make([]*activeSend, 0, len(m.active))
-	for _, a := range m.active {
-		active = append(active, a)
+	active := make(map[string]context.CancelFunc, len(m.active))
+	for id, a := range m.active {
+		active[id] = a.cancel
 	}
 	m.mu.Unlock()
-	for _, a := range active {
-		_ = a.stdin.Close()
+	for id := range active {
+		_ = m.Pause(id)
 	}
 	done := make(chan struct{})
 	go func() {
@@ -481,8 +207,8 @@ func (m *Manager) Shutdown() {
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
-		for _, a := range active {
-			a.cancel()
+		for _, cancel := range active {
+			cancel()
 		}
 	}
 }
@@ -512,8 +238,8 @@ func (m *Manager) snapshotLocked() TransferState {
 		merged = append(merged, rec)
 	}
 	slices.SortFunc(merged, func(a, b TransferRecord) int {
-		aRun := a.Status == "running"
-		bRun := b.Status == "running"
+		aRun := a.Status == "running" || a.Status == "pausing"
+		bRun := b.Status == "running" || b.Status == "pausing"
 		if aRun != bRun {
 			if aRun {
 				return -1
@@ -556,89 +282,4 @@ func notifyReceived(rec TransferRecord) {
 		Body:  body,
 	})
 	_ = n.Show()
-}
-
-// ---- CLI JSON 结构（snake_case） ----
-
-type cliConfig struct {
-	ReceiveDir string `json:"receive_dir"`
-	Enabled    bool   `json:"enabled"`
-}
-
-type cliItem struct {
-	Name  string `json:"name"`
-	IsDir bool   `json:"is_dir"`
-	Size  uint64 `json:"size"`
-}
-
-type cliRecord struct {
-	ID               string    `json:"id"`
-	Direction        string    `json:"direction"`
-	Peer             string    `json:"peer"`
-	Status           string    `json:"status"`
-	Title            string    `json:"title"`
-	Items            []cliItem `json:"items"`
-	SourcePaths      []string  `json:"source_paths"`
-	SaveDir          string    `json:"save_dir"`
-	SavedPaths       []string  `json:"saved_paths"`
-	TotalFiles       uint64    `json:"total_files"`
-	CompletedFiles   uint64    `json:"completed_files"`
-	TotalBytes       uint64    `json:"total_bytes"`
-	TransferredBytes uint64    `json:"transferred_bytes"`
-	CurrentFile      string    `json:"current_file"`
-	CreatedAt        uint64    `json:"created_at"`
-	UpdatedAt        uint64    `json:"updated_at"`
-	Error            string    `json:"error"`
-}
-
-func (r cliRecord) toRecord() TransferRecord {
-	items := make([]TransferItem, 0, len(r.Items))
-	for _, it := range r.Items {
-		items = append(items, TransferItem(it))
-	}
-	src := r.SourcePaths
-	if src == nil {
-		src = []string{}
-	}
-	saved := r.SavedPaths
-	if saved == nil {
-		saved = []string{}
-	}
-	return TransferRecord{
-		ID:               r.ID,
-		Direction:        r.Direction,
-		Peer:             r.Peer,
-		Status:           r.Status,
-		Title:            r.Title,
-		Items:            items,
-		SourcePaths:      src,
-		SaveDir:          r.SaveDir,
-		SavedPaths:       saved,
-		TotalFiles:       r.TotalFiles,
-		CompletedFiles:   r.CompletedFiles,
-		TotalBytes:       r.TotalBytes,
-		TransferredBytes: r.TransferredBytes,
-		CurrentFile:      r.CurrentFile,
-		CreatedAt:        r.CreatedAt,
-		UpdatedAt:        r.UpdatedAt,
-		Error:            r.Error,
-	}
-}
-
-type cliTransferList struct {
-	Config    cliConfig   `json:"config"`
-	Transfers []cliRecord `json:"transfers"`
-}
-
-type cliEvent struct {
-	Event            string     `json:"event"`
-	ID               string     `json:"id"`
-	Transfer         *cliRecord `json:"transfer"`
-	TransferredBytes uint64     `json:"transferred_bytes"`
-	TotalBytes       uint64     `json:"total_bytes"`
-	CompletedFiles   uint64     `json:"completed_files"`
-	TotalFiles       uint64     `json:"total_files"`
-	CurrentFile      string     `json:"current_file"`
-	SpeedBps         uint64     `json:"speed_bps"`
-	Error            string     `json:"error"`
 }

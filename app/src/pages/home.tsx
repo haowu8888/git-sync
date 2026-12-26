@@ -54,7 +54,7 @@ export function HomePage() {
   const subscribeUpdates = useUpdatesStore(state => state.subscribe)
   const subscribeTransfers = useTransferStore(state => state.subscribe)
   const activeTransferCount = useTransferStore(
-    state => state.state?.transfers.filter(t => t.status === 'running').length ?? 0,
+    state => state.state?.transfers.filter(t => t.status === 'running' || t.status === 'pausing').length ?? 0,
   )
 
   useEffect(() => subscribe(), [subscribe])
