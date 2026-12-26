@@ -60,7 +60,7 @@ pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
 pub fn unique_dest_path(dir: &Path, name: &str, is_dir: bool) -> Result<PathBuf> {
     validate_name(name)?;
     let first = dir.join(name);
-    if !first.exists() {
+    if !first.try_exists()? {
         return Ok(first);
     }
     let (stem, ext) = if is_dir {
@@ -74,7 +74,7 @@ pub fn unique_dest_path(dir: &Path, name: &str, is_dir: bool) -> Result<PathBuf>
         } else {
             dir.join(format!("{stem} ({i}).{ext}"))
         };
-        if !candidate.exists() {
+        if !candidate.try_exists()? {
             return Ok(candidate);
         }
     }

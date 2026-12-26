@@ -17,6 +17,20 @@ pub(super) struct ScanResult {
     pub source_paths: Vec<String>,
 }
 
+// Windows 先解析父目录再拼文件名，避免系统将真实的 nul 文件解释为设备。
+fn input_path(raw: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    if let (Some(parent), Some(name)) = (raw.parent(), raw.file_name()) {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        return Ok(fs::canonicalize(parent)?.join(name));
+    }
+    Ok(fs::canonicalize(raw)?)
+}
+
 pub(super) fn scan_inputs(inputs: &[PathBuf]) -> Result<ScanResult> {
     let mut roots = Vec::new();
     let mut dirs = Vec::new();
@@ -25,11 +39,13 @@ pub(super) fn scan_inputs(inputs: &[PathBuf]) -> Result<ScanResult> {
     let mut used_root_names = HashSet::new();
 
     for raw in inputs {
-        let meta = fs::metadata(raw).with_context(|| format!("无法读取 {}", raw.display()))?;
-        let canonical = fs::canonicalize(raw).unwrap_or_else(|_| raw.clone());
+        let disk_path =
+            input_path(raw).with_context(|| format!("解析发送路径 {} 失败", raw.display()))?;
+        let meta =
+            fs::metadata(&disk_path).with_context(|| format!("无法读取 {}", raw.display()))?;
         let base_name = raw
             .file_name()
-            .or_else(|| canonical.file_name())
+            .or_else(|| disk_path.file_name())
             .and_then(|s| s.to_str())
             .with_context(|| format!("无法获取 {} 的名称", raw.display()))?;
         validate_name(base_name)?;
@@ -39,7 +55,7 @@ pub(super) fn scan_inputs(inputs: &[PathBuf]) -> Result<ScanResult> {
         if meta.is_dir() {
             let before = files.len();
             dirs.push(root_name.clone());
-            walk_dir(raw, &root_name, &mut (&mut dirs, &mut files))?;
+            walk_dir(&disk_path, &root_name, &mut (&mut dirs, &mut files))?;
             let dir_size: u64 = files[before..].iter().map(|f| f.entry.size).sum();
             roots.push(RootEntry {
                 name: root_name,
@@ -53,10 +69,7 @@ pub(super) fn scan_inputs(inputs: &[PathBuf]) -> Result<ScanResult> {
                 is_dir: false,
                 size: entry.size,
             });
-            files.push(LocalFile {
-                entry,
-                disk_path: raw.clone(),
-            });
+            files.push(LocalFile { entry, disk_path });
         } else {
             bail!("不支持发送特殊文件：{}", raw.display());
         }
@@ -100,7 +113,9 @@ fn walk_dir(
             output.0.push(rel.clone());
             walk_dir(&path, &rel, output)?;
         } else if file_type.is_file() {
-            let meta = item.metadata()?;
+            let meta = item
+                .metadata()
+                .with_context(|| format!("读取文件信息 {} 失败", path.display()))?;
             output.1.push(LocalFile {
                 entry: make_file_entry(rel, &meta),
                 disk_path: path,

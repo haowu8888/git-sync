@@ -290,3 +290,7 @@ mod pause;
 
 #[path = "transfer/batch.rs"]
 mod batch;
+
+#[cfg(windows)]
+#[path = "transfer/windows_paths.rs"]
+mod windows_paths;

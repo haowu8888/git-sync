@@ -150,9 +150,9 @@ impl Session {
     }
 
     fn transfer(&mut self, stream: &mut (impl Read + Write)) -> Result<Option<Vec<String>>> {
-        let entries = self.prepare()?;
-        write_msg(stream, &ServerMsg::ResumePlan { entries })?;
-        while let Some(msg) = next_command(stream)? {
+        let entries = self.prepare().context("准备接收断点失败")?;
+        write_msg(stream, &ServerMsg::ResumePlan { entries }).context("发送断点清单失败")?;
+        while let Some(msg) = next_command(stream).context("读取发送端指令失败")? {
             match msg {
                 ClientMsg::FileStart {
                     index,
@@ -164,7 +164,13 @@ impl Session {
                         offset,
                         size,
                     };
-                    if !receive_file(self, stream, start)? {
+                    let received = receive_file(self, stream, start).with_context(|| {
+                        self.files.get(index).map_or_else(
+                            || format!("接收文件索引 {index} 失败"),
+                            |entry| format!("接收文件 {} 失败", entry.path),
+                        )
+                    })?;
+                    if !received {
                         break;
                     }
                 }
@@ -178,15 +184,27 @@ impl Session {
 
     fn prepare(&mut self) -> Result<Vec<ResumeEntry>> {
         // 新传输没有断点，无需为清单中每个文件访问一次磁盘。
-        if !self.data_dir.try_exists()? {
+        let existing = self.data_dir.try_exists()?;
+        if !existing {
             fs::create_dir_all(&self.data_dir).context("创建暂存目录失败")?;
+        }
+        // Windows 上只解析已存在的基目录，清单中的每个名称按字面拼接。
+        #[cfg(windows)]
+        {
+            self.data_dir = fs::canonicalize(&self.data_dir).context("解析暂存目录失败")?;
+        }
+        if !existing {
             return Ok(Vec::new());
         }
-        self.state = StagingState::load(&self.state_file)?;
+        self.state = StagingState::load(&self.state_file).context("读取 state.json 失败")?;
         let mut entries = Vec::new();
         for (index, entry) in self.files.iter().enumerate() {
             let dest = safe_join(&self.data_dir, &entry.path)?;
-            let Some(resume) = self.state.resume(&dest, entry, index)? else {
+            let Some(resume) = self
+                .state
+                .resume(&dest, entry, index)
+                .with_context(|| format!("检查文件 {} 的断点失败", entry.path))?
+            else {
                 continue;
             };
             match resume {
@@ -220,7 +238,8 @@ impl Session {
         }
         // 文件的父目录在写入时按需创建，最后补齐空目录。
         for dir in &self.dirs {
-            fs::create_dir_all(safe_join(&self.data_dir, dir)?)?;
+            fs::create_dir_all(safe_join(&self.data_dir, dir)?)
+                .with_context(|| format!("创建接收目录 {dir} 失败"))?;
         }
         let saved_paths = finalize_transfer(&self.data_dir, &self.receive_dir, &self.roots)?;
         fs::remove_dir_all(staging_dir(&self.receive_dir, &self.record.id))?;

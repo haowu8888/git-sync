@@ -110,18 +110,27 @@ pub(super) fn finalize_transfer(
     roots: &[RootEntry],
 ) -> Result<Vec<String>> {
     let mut saved_paths = Vec::with_capacity(roots.len());
+    #[cfg(windows)]
+    let destination = fs::canonicalize(receive_dir).context("解析接收目录失败")?;
+    #[cfg(not(windows))]
+    let destination = receive_dir;
     for root in roots {
         let src = data_dir.join(&root.name);
-        if !src.exists() {
+        if !src
+            .try_exists()
+            .with_context(|| format!("检查暂存项 {} 失败", root.name))?
+        {
             if root.is_dir {
                 fs::create_dir_all(&src)?;
             } else {
                 bail!("暂存文件缺失：{}", root.name);
             }
         }
-        let dest = unique_dest_path(receive_dir, &root.name, root.is_dir)?;
+        let dest = unique_dest_path(&destination, &root.name, root.is_dir)?;
         move_entry(&src, &dest).with_context(|| format!("移动到 {} 失败", dest.display()))?;
-        saved_paths.push(dest.to_string_lossy().into_owned());
+        // 桌面端使用用户配置的目录，避免向资源管理器传递内部路径前缀。
+        let name = dest.file_name().context("接收目标缺少文件名")?;
+        saved_paths.push(receive_dir.join(name).to_string_lossy().into_owned());
     }
     Ok(saved_paths)
 }
