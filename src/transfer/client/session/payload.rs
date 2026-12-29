@@ -1,15 +1,20 @@
+use super::source::Target;
 use super::*;
-use crate::transfer::protocol::{hash_prefix, hex_encode};
-use scan::LocalFile;
+use crate::transfer::protocol::{hex_encode, BATCH_FILES};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{Seek, SeekFrom};
 
 pub(super) const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
 const STORE_SAVE_INTERVAL: Duration = Duration::from_millis(500);
-// 控制未读取的 FileAck 数量，兼容逐文件回复的旧接收端。
-const BATCH_FILES: usize = 64;
+// 按实际帧大小限制未确认的数据量，避免高延迟路径上每批都停下来等待。
 const BATCH_BYTES: usize = 1024 * 1024;
+
+struct Pending {
+    last: usize,
+    count: u64,
+    bytes: usize,
+}
 
 #[derive(Default)]
 struct Batch {
@@ -39,39 +44,6 @@ impl Batch {
     }
 }
 
-pub(super) struct Target<'a> {
-    pub index: usize,
-    pub local: &'a LocalFile,
-    pub resume: Option<&'a ResumeEntry>,
-}
-
-impl Target<'_> {
-    fn open(&self) -> Result<(File, u64, Sha256)> {
-        let path = &self.local.disk_path;
-        let mut file =
-            File::open(path).with_context(|| format!("打开文件 {} 失败", path.display()))?;
-        let size = file.metadata()?.len();
-        if size != self.local.entry.size {
-            bail!("文件 {} 在传输期间大小发生变化，请重新发送", path.display());
-        }
-        if let Some(ResumeEntry::Partial {
-            offset,
-            prefix_sha256,
-            ..
-        }) = self.resume
-        {
-            if *offset > 0 && *offset <= size {
-                let (prefix, hasher) = hash_prefix(&mut file, *offset)?;
-                if prefix == *prefix_sha256 {
-                    return Ok((file, *offset, hasher));
-                }
-                file.seek(SeekFrom::Start(0))?;
-            }
-        }
-        Ok((file, 0, Sha256::new()))
-    }
-}
-
 pub(super) struct Payload<'a> {
     record: &'a mut TransferRecord,
     input: &'a Inputs<'a>,
@@ -81,10 +53,17 @@ pub(super) struct Payload<'a> {
     window_bytes: u64,
     speed: u64,
     batch: Batch,
+    batch_ack: bool,
+    pending: VecDeque<Pending>,
+    outstanding: usize,
 }
 
 impl<'a> Payload<'a> {
-    pub(super) fn new(record: &'a mut TransferRecord, input: &'a Inputs<'a>) -> Self {
+    pub(super) fn new(
+        record: &'a mut TransferRecord,
+        input: &'a Inputs<'a>,
+        batch_ack: bool,
+    ) -> Self {
         Self {
             record,
             input,
@@ -94,10 +73,48 @@ impl<'a> Payload<'a> {
             window_bytes: 0,
             speed: 0,
             batch: Batch::default(),
+            batch_ack,
+            pending: VecDeque::new(),
+            outstanding: 0,
         }
     }
 
-    pub(super) fn file(
+    pub(super) fn send_files(
+        &mut self,
+        stream: &mut (impl Read + Write),
+        resume_map: &HashMap<usize, ResumeEntry>,
+    ) -> Result<(), SendOutcome> {
+        let result = self.send_pending_files(stream, resume_map);
+        if matches!(result, Ok(()) | Err(SendOutcome::Paused)) {
+            self.drain(stream)?;
+        }
+        result
+    }
+
+    fn send_pending_files(
+        &mut self,
+        stream: &mut (impl Read + Write),
+        resume_map: &HashMap<usize, ResumeEntry>,
+    ) -> Result<(), SendOutcome> {
+        for (index, local) in self.input.scan.files.iter().enumerate() {
+            self.input.check_pause()?;
+            let resume = resume_map.get(&index);
+            if matches!(resume, Some(ResumeEntry::Complete { .. })) {
+                continue;
+            }
+            self.file(
+                stream,
+                Target {
+                    index,
+                    local,
+                    resume,
+                },
+            )?;
+        }
+        self.flush_batch(stream)
+    }
+
+    fn file(
         &mut self,
         stream: &mut (impl Read + Write),
         target: Target<'_>,
@@ -106,6 +123,7 @@ impl<'a> Payload<'a> {
         let small = size <= CHUNK_SIZE as u64 && target.resume.is_none();
         if !small {
             self.flush_batch(stream)?;
+            self.drain(stream)?;
         }
         let first = self.record.current_file.is_none();
         self.record.current_file = Some(target.local.entry.path.clone());
@@ -127,26 +145,57 @@ impl<'a> Payload<'a> {
         self.stream_file(stream, target, (file, offset, hasher))
     }
 
-    pub(super) fn flush_batch(
-        &mut self,
-        stream: &mut (impl Read + Write),
-    ) -> Result<(), SendOutcome> {
+    fn flush_batch(&mut self, stream: &mut (impl Read + Write)) -> Result<(), SendOutcome> {
         if self.batch.indices.is_empty() {
             return Ok(());
         }
         self.input.check_pause()?;
         let batch = std::mem::take(&mut self.batch);
+        if self.batch_ack {
+            let count = batch.indices.len();
+            let last = *batch.indices.last().context("空传输批次")?;
+            stream.write_all(&encode_msg(&ClientMsg::BatchStart { count })?)?;
+            let bytes = batch.frames.len();
+            self.pending.push_back(Pending {
+                last,
+                count: count as u64,
+                bytes,
+            });
+            self.outstanding += bytes;
+        }
         stream.write_all(&batch.frames)?;
         stream.flush()?;
         self.record.transferred_bytes += batch.file_bytes;
         self.window_bytes += batch.wire_bytes;
         self.report(true)?;
-        // 先连续发出整批，再按序核对每个确认，任一文件失败都不发送 Finish。
-        for index in batch.indices {
-            confirm(stream, index, &self.record.peer)?;
-            self.record.completed_files += 1;
+        if self.batch_ack {
+            while self.outstanding >= BATCH_BYTES {
+                self.confirm_next(stream)?;
+            }
+        } else {
+            // 旧版仍按文件确认，避免积压大量回复。
+            for index in batch.indices {
+                confirm(stream, index, &self.record.peer)?;
+                self.record.completed_files += 1;
+            }
         }
-        self.report(true)?;
+        self.report(!self.batch_ack)?;
+        Ok(())
+    }
+
+    fn confirm_next(&mut self, stream: &mut impl Read) -> Result<(), SendOutcome> {
+        let pending = self.pending.pop_front().context("缺少待确认的传输批次")?;
+        confirm(stream, pending.last, &self.record.peer)?;
+        self.record.completed_files += pending.count;
+        self.outstanding -= pending.bytes;
+        self.report(self.pending.is_empty())?;
+        Ok(())
+    }
+
+    fn drain(&mut self, stream: &mut impl Read) -> Result<(), SendOutcome> {
+        while !self.pending.is_empty() {
+            self.confirm_next(stream)?;
+        }
         Ok(())
     }
 

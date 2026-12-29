@@ -1,9 +1,10 @@
 // 首页：在「仓库同步」与「文件传输」之间切换，管理已配对电脑的同步目录与点对点文件传输。
 
-import { CircleAlertIcon, DownloadIcon, FolderGit2Icon, FolderIcon, PlayIcon, RefreshCwIcon, SendIcon, SettingsIcon, SquareIcon } from 'lucide-react'
+import { BookOpenIcon, CircleAlertIcon, DownloadIcon, FolderGit2Icon, FolderIcon, PlayIcon, RefreshCwIcon, SendIcon, SettingsIcon, SquareIcon } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 
+import { GuideSheet } from '@/components/guide-sheet'
 import { TransferPanel } from '@/components/transfer-panel'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -47,6 +48,7 @@ type HomeView = 'sync' | 'transfer'
 
 export function HomePage() {
   const [view, setView] = useState<HomeView>('sync')
+  const [guideOpen, setGuideOpen] = useState(false)
   const overview = useGitSyncStore(state => state.overview)
   const error = useGitSyncStore(state => state.error)
   const subscribe = useGitSyncStore(state => state.subscribe)
@@ -97,6 +99,22 @@ export function HomePage() {
             </SegmentedControl>
           )}
           <div className="flex items-center gap-1">
+            <Tooltip>
+              <TooltipTrigger
+                render={(
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    aria-label="使用教程与命令"
+                    onClick={() => setGuideOpen(true)}
+                  />
+                )}
+              >
+                <BookOpenIcon aria-hidden="true" />
+                <span className="max-md:hidden">教程</span>
+              </TooltipTrigger>
+              <TooltipPopup>使用教程与命令</TooltipPopup>
+            </Tooltip>
             <RefreshButton />
             <IconButton label={hasUpdate ? '设置（有新版本）' : '设置'} disabled={!inMyGo} onClick={() => Windows.openSettings()}>
               <span className="relative inline-flex">
@@ -117,24 +135,26 @@ export function HomePage() {
           </Alert>
         )}
         {overview
-          ? <Content overview={overview} view={view} />
+          ? <Content overview={overview} view={view} onOpenGuide={() => setGuideOpen(true)} />
           : !error && <Spinner aria-label="正在读取" className="m-auto text-muted-foreground" />}
       </main>
+
+      <GuideSheet open={guideOpen} onOpenChange={setGuideOpen} overview={overview} />
     </div>
   )
 }
 
-function Content({ overview, view }: { overview: Overview, view: HomeView }) {
+function Content({ overview, view, onOpenGuide }: { overview: Overview, view: HomeView, onOpenGuide: () => void }) {
   if (overview.install === 'missing') {
     return (
-      <Notice icon={<DownloadIcon aria-hidden="true" />} title="没有找到 gitsync">
+      <Notice icon={<DownloadIcon aria-hidden="true" />} title="没有找到 gitsync" onOpenGuide={onOpenGuide}>
         请先安装命令行程序 gitsync：macOS 放到 /usr/local/bin，Windows 放到 PATH 中的任意目录。改过 PATH 时需要重新打开本应用。
       </Notice>
     )
   }
   if (overview.install === 'outdated') {
     return (
-      <Notice icon={<DownloadIcon aria-hidden="true" />} title="gitsync 版本太旧">
+      <Notice icon={<DownloadIcon aria-hidden="true" />} title="gitsync 版本太旧" onOpenGuide={onOpenGuide}>
         请在终端运行
         {' '}
         <Code>gitsync update</Code>
@@ -147,7 +167,7 @@ function Content({ overview, view }: { overview: Overview, view: HomeView }) {
     return <TransferPanel paired={overview.paired} />
   if (overview.folders.length === 0) {
     return (
-      <Notice icon={<FolderIcon aria-hidden="true" />} title="还没有同步目录">
+      <Notice icon={<FolderIcon aria-hidden="true" />} title="还没有同步目录" onOpenGuide={onOpenGuide}>
         请在终端进入要同步的仓库，运行
         {' '}
         <Code>gitsync start .</Code>
@@ -157,7 +177,17 @@ function Content({ overview, view }: { overview: Overview, view: HomeView }) {
   return <MachineTabs groups={groupByMachine(overview)} />
 }
 
-function Notice({ icon, title, children }: { icon: ReactNode, title: string, children: ReactNode }) {
+function Notice({
+  icon,
+  title,
+  onOpenGuide,
+  children,
+}: {
+  icon: ReactNode
+  title: string
+  onOpenGuide: () => void
+  children: ReactNode
+}) {
   return (
     <Empty>
       <EmptyHeader>
@@ -166,7 +196,13 @@ function Notice({ icon, title, children }: { icon: ReactNode, title: string, chi
         <EmptyDescription>{children}</EmptyDescription>
       </EmptyHeader>
       <EmptyContent>
-        <RecheckButton />
+        <div className="flex items-center gap-2">
+          <RecheckButton />
+          <Button type="button" variant="outline" onClick={onOpenGuide}>
+            <BookOpenIcon aria-hidden="true" />
+            查看教程
+          </Button>
+        </div>
       </EmptyContent>
     </Empty>
   )

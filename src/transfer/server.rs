@@ -59,7 +59,7 @@ pub fn handle_session(
 mod receive;
 mod staging;
 
-use receive::receive_file;
+use receive::receive_group;
 use staging::{finalize_transfer, validate_manifest, StagingState};
 
 /// TLS 在收到 close_notify 后返回 Ok(0)，非正常断线则返回 I/O 错误。
@@ -151,26 +151,18 @@ impl Session {
 
     fn transfer(&mut self, stream: &mut (impl Read + Write)) -> Result<Option<Vec<String>>> {
         let entries = self.prepare().context("准备接收断点失败")?;
-        write_msg(stream, &ServerMsg::ResumePlan { entries }).context("发送断点清单失败")?;
+        write_msg(
+            stream,
+            &ServerMsg::ResumePlan {
+                entries,
+                batch_ack: true,
+            },
+        )
+        .context("发送断点清单失败")?;
         while let Some(msg) = next_command(stream).context("读取发送端指令失败")? {
             match msg {
-                ClientMsg::FileStart {
-                    index,
-                    offset,
-                    size,
-                } => {
-                    let start = receive::Start {
-                        index,
-                        offset,
-                        size,
-                    };
-                    let received = receive_file(self, stream, start).with_context(|| {
-                        self.files.get(index).map_or_else(
-                            || format!("接收文件索引 {index} 失败"),
-                            |entry| format!("接收文件 {} 失败", entry.path),
-                        )
-                    })?;
-                    if !received {
+                ClientMsg::FileStart { .. } | ClientMsg::BatchStart { .. } => {
+                    if !receive_group(self, stream, msg)? {
                         break;
                     }
                 }

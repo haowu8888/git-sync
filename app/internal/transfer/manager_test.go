@@ -4,7 +4,43 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 )
+
+func TestReceiveSpeedUsesElapsedTimeAndResets(t *testing.T) {
+	mgr := New(nil)
+	now := time.Unix(100, 0)
+	record := TransferRecord{ID: "in", Direction: "receive", Status: "running"}
+	check := func(after time.Duration, bytes, want uint64) {
+		t.Helper()
+		now = now.Add(after)
+		record.TransferredBytes = bytes
+		mgr.records = []TransferRecord{record}
+		mgr.receiving = measureReceives(mgr.receiving, mgr.records, now)
+		if got := mgr.State().Transfers[0].SpeedBps; got != want {
+			t.Fatalf("speed at %v: got %d, want %d", now, got, want)
+		}
+	}
+	check(0, 0, 0)
+	check(time.Second, 8000, 0) // 接收端恢复断点
+	record.CurrentFile = "a"
+	check(time.Second, 9000, 0)
+	check(1500*time.Millisecond, 12000, 2000)
+	check(1500*time.Millisecond, 12000, 1000)
+	check(receiveWindow, 12000, 0)
+	check(time.Second, 100, 0)
+	check(time.Second, 500, 400)
+	record.Status = "paused"
+	check(time.Second, 500, 0)
+	record.Status = "running"
+	check(time.Second, 6000, 0)
+	check(time.Second, 7000, 1000)
+	record.Status = "completed"
+	check(time.Second, 7000, 0)
+	if len(mgr.receiving) != 0 {
+		t.Fatal("completed receive still has samples")
+	}
+}
 
 func TestPauseOnceWhileProgressArrives(t *testing.T) {
 	reader, writer, err := os.Pipe()

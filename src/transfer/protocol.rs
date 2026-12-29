@@ -19,6 +19,8 @@ pub const HANDSHAKE_LINE: &str = "gitsync/1\ttransfer\t1";
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// 流式读写缓冲区大小。
 pub const CHUNK_SIZE: usize = 64 * 1024;
+/// 仅向声明支持批量确认的接收端发送 BatchStart。仍逐个校验文件和断点。
+pub(crate) const BATCH_FILES: usize = 64;
 
 /// 顶层发送项（文件或文件夹）的摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +54,9 @@ pub enum ClientMsg {
         dirs: Vec<String>,
         files: Vec<FileEntry>,
     },
+    BatchStart {
+        count: usize,
+    },
     FileStart {
         index: usize,
         offset: u64,
@@ -84,6 +89,8 @@ pub enum ResumeEntry {
 pub enum ServerMsg {
     ResumePlan {
         entries: Vec<ResumeEntry>,
+        #[serde(default)]
+        batch_ack: bool,
     },
     FileAck {
         index: usize,

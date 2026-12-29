@@ -34,6 +34,7 @@ type Manager struct {
 	records      []TransferRecord
 	lastErr      string
 	active       map[string]*activeSend
+	receiving    map[string][]receiveSample
 	seenReceived map[string]bool
 	initialized  bool
 	onChange     func(TransferState)
@@ -135,6 +136,7 @@ func (m *Manager) Refresh(ctx context.Context) (TransferState, error) {
 		}
 	}
 	m.initialized = true
+	m.receiving = measureReceives(m.receiving, records, time.Now())
 	m.records = records
 	snap := m.snapshotLocked()
 	m.mu.Unlock()
@@ -234,6 +236,9 @@ func (m *Manager) snapshotLocked() TransferState {
 	for _, rec := range m.records {
 		if seen[rec.ID+":"+rec.Direction] {
 			continue
+		}
+		if rec.Direction == "receive" && rec.Status == "running" {
+			rec.SpeedBps = receiveSpeed(m.receiving[rec.ID])
 		}
 		merged = append(merged, rec)
 	}

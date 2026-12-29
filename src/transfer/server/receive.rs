@@ -1,14 +1,66 @@
 use super::*;
-use crate::transfer::protocol::hex_encode;
+use crate::transfer::protocol::{hex_encode, BATCH_FILES};
 use sha2::{Digest, Sha256};
 use staging::{apply_mode, CompletedFile};
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom};
 
-pub(super) struct Start {
-    pub index: usize,
-    pub offset: u64,
-    pub size: u64,
+struct Start {
+    index: usize,
+    offset: u64,
+    size: u64,
+}
+
+// 旧客户端独立发送 FileStart，仍逐个回复。新版每批仅在全部校验成功后回复末尾索引。
+pub(super) fn receive_group(
+    session: &mut Session,
+    stream: &mut (impl Read + Write),
+    message: ClientMsg,
+) -> Result<bool> {
+    let (count, mut first) = match message {
+        ClientMsg::BatchStart { count } if (1..=BATCH_FILES).contains(&count) => (count, None),
+        ClientMsg::FileStart { .. } => (1, Some(message)),
+        _ => bail!("无效的传输批次"),
+    };
+    for position in 1..=count {
+        let command = match first.take() {
+            Some(start) => start,
+            None => read_msg(stream)?,
+        };
+        let ClientMsg::FileStart {
+            index,
+            offset,
+            size,
+        } = command
+        else {
+            bail!("批次内期望 file_start");
+        };
+        let start = Start {
+            index,
+            offset,
+            size,
+        };
+        let received = receive_file(session, stream, start).with_context(|| {
+            session.files.get(index).map_or_else(
+                || format!("接收文件索引 {index} 失败"),
+                |entry| format!("接收文件 {} 失败", entry.path),
+            )
+        })?;
+        if !received {
+            return Ok(false);
+        }
+        if position == count {
+            write_msg(
+                stream,
+                &ServerMsg::FileAck {
+                    index,
+                    ok: true,
+                    error: None,
+                },
+            )?;
+        }
+    }
+    Ok(true)
 }
 
 fn open_file(dest: &std::path::Path, offset: u64) -> Result<(File, Sha256)> {
@@ -34,7 +86,7 @@ fn open_file(dest: &std::path::Path, offset: u64) -> Result<(File, Sha256)> {
     Ok((file, hasher))
 }
 
-pub(super) fn receive_file(
+fn receive_file(
     session: &mut Session,
     stream: &mut (impl Read + Write),
     start: Start,
@@ -78,14 +130,6 @@ pub(super) fn receive_file(
     }
     apply_mode(&dest, entry.mode);
     session.commit(entry, actual)?;
-    write_msg(
-        stream,
-        &ServerMsg::FileAck {
-            index,
-            ok: true,
-            error: None,
-        },
-    )?;
     Ok(true)
 }
 

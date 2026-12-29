@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn legacy_resume_plan_keeps_per_file_acknowledgements() {
+    let msg: ServerMsg = serde_json::from_str(r#"{"type":"resume_plan","entries":[]}"#).unwrap();
+    assert!(matches!(
+        msg,
+        ServerMsg::ResumePlan {
+            batch_ack: false,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn rejects_unsafe_paths() {
     for bad in [
         "",

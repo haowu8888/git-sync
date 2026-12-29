@@ -1,4 +1,5 @@
 mod payload;
+mod source;
 
 use super::*;
 use std::collections::HashMap;
@@ -115,37 +116,10 @@ fn exchange(
 ) -> Result<(), SendOutcome> {
     input.manifest(stream, record)?;
     wait_for_plan(stream, input)?;
-    let entries = resume_plan(stream, &record.peer)?;
-    let mut resume_map = HashMap::new();
-    for entry in entries {
-        let index = match entry {
-            ResumeEntry::Complete { index } => {
-                let file = input.scan.files.get(index).context("断点文件索引越界")?;
-                record.completed_files += 1;
-                record.transferred_bytes += file.entry.size;
-                index
-            }
-            ResumeEntry::Partial { index, .. } => index,
-        };
-        resume_map.insert(index, entry);
-    }
-    let mut payload = Payload::new(record, input);
-    for (index, local) in input.scan.files.iter().enumerate() {
-        input.check_pause()?;
-        let resume = resume_map.get(&index);
-        if matches!(resume, Some(ResumeEntry::Complete { .. })) {
-            continue;
-        }
-        payload.file(
-            stream,
-            payload::Target {
-                index,
-                local,
-                resume,
-            },
-        )?;
-    }
-    payload.flush_batch(stream)?;
+    let (entries, batch_ack) = resume_plan(stream, &record.peer)?;
+    let resume_map = index_resume(input.scan, record, entries)?;
+    let mut payload = Payload::new(record, input, batch_ack);
+    payload.send_files(stream, &resume_map)?;
     input.check_pause()?;
     input.stage(&record.id, "等待接收端保存文件".into());
     write_msg(stream, &ClientMsg::Finish)?;
@@ -159,6 +133,27 @@ fn exchange(
             "收到意外的结束消息：{other:?}"
         ))),
     }
+}
+
+fn index_resume(
+    scan: &ScanResult,
+    record: &mut TransferRecord,
+    entries: Vec<ResumeEntry>,
+) -> Result<HashMap<usize, ResumeEntry>> {
+    let mut resume_map = HashMap::new();
+    for entry in entries {
+        let index = match entry {
+            ResumeEntry::Complete { index } => {
+                let file = scan.files.get(index).context("断点文件索引越界")?;
+                record.completed_files += 1;
+                record.transferred_bytes += file.entry.size;
+                index
+            }
+            ResumeEntry::Partial { index, .. } => index,
+        };
+        resume_map.insert(index, entry);
+    }
+    Ok(resume_map)
 }
 
 // 接收端可能正在检查大量断点。只在首字节到达前轮询，避免重读半个消息帧。
@@ -184,9 +179,9 @@ fn wait_for_plan(stream: &mut TransferStream<'_>, input: &Inputs<'_>) -> Result<
     Ok(())
 }
 
-fn resume_plan(stream: &mut impl Read, machine: &str) -> Result<Vec<ResumeEntry>> {
+fn resume_plan(stream: &mut impl Read, machine: &str) -> Result<(Vec<ResumeEntry>, bool)> {
     match read_msg(stream)? {
-        ServerMsg::ResumePlan { entries } => Ok(entries),
+        ServerMsg::ResumePlan { entries, batch_ack } => Ok((entries, batch_ack)),
         ServerMsg::Error { message } => bail!("{machine}：{message}"),
         other => bail!("收到意外的断点续传响应：{other:?}"),
     }

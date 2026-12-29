@@ -40,12 +40,6 @@ function formatBytes(bytes: number) {
   return `${bytes} B`
 }
 
-function formatSpeed(bps?: number) {
-  if (!bps || bps <= 0)
-    return ''
-  return `${formatBytes(bps)}/s`
-}
-
 export function TransferRow({ record }: { record: TransferRecord }) {
   const pause = useTransferStore(s => s.pause)
   const resume = useTransferStore(s => s.resume)
@@ -71,7 +65,7 @@ export function TransferRow({ record }: { record: TransferRecord }) {
       : 0
 
   const statusMeta = STATUS_META[record.status] ?? { label: record.status, variant: 'secondary' as const }
-  const speed = formatSpeed(record.speedBps)
+  const speed = `${formatBytes(record.speedBps ?? 0)}/s`
 
   return (
     <div className="flex flex-col gap-2 px-4 py-3">
@@ -111,10 +105,10 @@ export function TransferRow({ record }: { record: TransferRecord }) {
                   ? formatBytes(record.totalBytes)
                   : `${formatBytes(record.transferredBytes)} / ${formatBytes(record.totalBytes)}`}
               </span>
-              {isRunning && !isPausing && speed && (
+              {isRunning && !isPausing && (
                 <>
                   <span>·</span>
-                  <span className="text-foreground">{speed}</span>
+                  <span className="text-foreground">{`${isSend ? '发送' : '接收'} ${speed}`}</span>
                 </>
               )}
               {!isRunning && record.updatedAt > 0 && (

@@ -2,8 +2,10 @@ use super::*;
 
 #[test]
 fn small_file_batches_keep_contents_and_cross_large_file_boundaries() {
-    const COUNT: usize = 140;
-    const LARGE: usize = 70;
+    const COUNT: usize = 204;
+    const LARGE: usize = 140;
+    const FIRST_BATCH: usize = 64;
+    const FIRST_BATCH_BYTES: usize = FIRST_BATCH * (FIRST_BATCH - 1) / 2;
     let sender = Machine::new();
     let receiver = Machine::new();
     sender.trust_with_ip("rx", &receiver);
@@ -35,9 +37,14 @@ fn small_file_batches_keep_contents_and_cross_large_file_boundaries() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert!(events.iter().any(|ev| ev["event"] == "preparing"));
-    assert!(events.iter().any(|ev| ev["event"] == "progress"
-        && ev["completed_files"] == 0
-        && ev["transferred_bytes"].as_u64().unwrap() > 0));
+    assert!(
+        events.iter().any(|ev| ev["event"] == "progress"
+            && ev["completed_files"] == 0
+            && ev["transferred_bytes"].as_u64().unwrap() > FIRST_BATCH_BYTES as u64),
+        "发送第二批小文件前不应等待第一批确认"
+    );
+    assert_eq!(events.last().unwrap()["event"], "done");
+    assert_eq!(events.last().unwrap()["transfer"]["completed_files"], COUNT);
     let list = receiver.transfer_list();
     assert_eq!(list.transfers[0].completed_files, COUNT as u64);
     for i in 0..COUNT {
