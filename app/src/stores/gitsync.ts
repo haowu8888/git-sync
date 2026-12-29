@@ -17,9 +17,13 @@ interface GitSyncState {
   error?: string
   /** 正在切换的目录：编号 → 目标状态。 */
   switching: Record<number, boolean>
+  /** 正在从同步列表移除的目录编号。 */
+  removing: Record<number, true>
   refresh: () => Promise<void>
   /** 启动或停止这些目录；个别失败时其余的照常进行，最后抛出原因。 */
   setEnabled: (ids: number[], enabled: boolean) => Promise<void>
+  /** 停止并从同步列表移除这些目录（不删除本地文件）；同时通知关联的机器取消关联。 */
+  remove: (ids: number[]) => Promise<void>
   /** 读取并保持更新，返回停止函数。 */
   subscribe: () => () => void
 }
@@ -55,6 +59,7 @@ export const useGitSyncStore = create<GitSyncState>()((set, get) => {
 
   return {
     switching: {},
+    removing: {},
     refresh: () => {
       loading ??= read().finally(() => {
         loading = undefined
@@ -62,7 +67,7 @@ export const useGitSyncStore = create<GitSyncState>()((set, get) => {
       return loading
     },
     setEnabled: async (requested, enabled) => {
-      const ids = requested.filter(id => !(id in get().switching))
+      const ids = requested.filter(id => !(id in get().switching) && !(id in get().removing))
       if (ids.length === 0)
         return
       set(state => ({
@@ -80,6 +85,27 @@ export const useGitSyncStore = create<GitSyncState>()((set, get) => {
         await get().refresh()
         set(state => ({
           switching: Object.fromEntries(Object.entries(state.switching).filter(([id]) => !ids.includes(Number(id)))),
+        }))
+      }
+    },
+    remove: async requested => {
+      const ids = requested.filter(id => !(id in get().switching) && !(id in get().removing))
+      if (ids.length === 0)
+        return
+      set(state => ({
+        removing: {
+          ...state.removing,
+          ...Object.fromEntries(ids.map(id => [id, true as const])),
+        },
+      }))
+      try {
+        if (inMyGo)
+          await GitSync.remove(ids)
+      } finally {
+        await loading
+        await get().refresh()
+        set(state => ({
+          removing: Object.fromEntries(Object.entries(state.removing).filter(([id]) => !ids.includes(Number(id)))),
         }))
       }
     },

@@ -473,3 +473,50 @@ fn folders_are_managed_by_number() {
     assert!(run(&["list"]).contains("暂无"));
     assert!(second_dir.path().join(".git").exists());
 }
+
+#[test]
+fn cross_network_peer_discovers_fallback_port_via_daemon() {
+    let laptop_port = free_port();
+    let desktop_port = free_port();
+    let mut laptop = Machine::new(laptop_port, desktop_port);
+    let mut desktop = Machine::new(desktop_port, laptop_port);
+    laptop.trust("desktop", &desktop);
+    desktop.trust("laptop", &laptop);
+
+    let (laptop_dir, laptop_git) = repo();
+    let (desktop_dir, desktop_git) = clone_of(laptop_dir.path());
+    let custom_port = free_port();
+
+    // 模拟跨网络（关闭 mDNS），且 desktop 使用非默认端口（如同默认端口被 Windows 保留后回退）。
+    write_config_in(
+        laptop.home.path(),
+        &laptop_git,
+        "machine_id = \"laptop\"\ndiscovery = \"static\"\npoll_interval_secs = 1\ndebounce_ms = 50\n",
+    );
+    write_config_in(
+        desktop.home.path(),
+        &desktop_git,
+        &format!(
+            "machine_id = \"desktop\"\ndiscovery = \"static\"\npoll_interval_secs = 1\ndebounce_ms = 50\n[serve]\nport = {custom_port}\n"
+        ),
+    );
+
+    laptop.start_daemon();
+    desktop.start_daemon();
+
+    laptop.ok(
+        laptop_dir.path(),
+        &["link", "desktop", desktop_dir.path().to_str().unwrap()],
+    );
+    wait_until("both watches running", || {
+        is_running(&laptop_git).unwrap() && is_running(&desktop_git).unwrap()
+    });
+
+    write(desktop_dir.path(), "from_desktop.txt", "hello via daemon port query\n");
+    wait_until("laptop pulls change from desktop non-default port", || {
+        fs::read_to_string(laptop_dir.path().join("from_desktop.txt"))
+            .map(|s| s.replace("\r\n", "\n"))
+            .unwrap_or_default()
+            == "hello via daemon port query\n"
+    });
+}

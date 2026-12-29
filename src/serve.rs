@@ -116,7 +116,7 @@ pub fn read_line(stream: &mut impl Read, max: usize) -> std::io::Result<String> 
 pub type OnChanged = Box<dyn Fn(&str) + Send + Sync>;
 
 /// 开始监听并在后台提供服务，返回端口号。未指定 `port` 时使用 [`default_port`]，
-/// 如果它已被占用则改用任意空闲端口。
+/// 如果它已被占用或被系统保留，则先在 20000–29999 内寻找可用端口，最后再回退到系统分配端口。
 pub fn start(git: &Git, port: Option<u16>, on_changed: OnChanged) -> Result<u16> {
     Allowed::load()?; // 配置有误时在启动时就报告
     let identity = Arc::new(Identity::load_or_create()?);
@@ -126,8 +126,12 @@ pub fn start(git: &Git, port: Option<u16>, on_changed: OnChanged) -> Result<u16>
         (None, Some(repo)) => {
             let port = default_port(&repo);
             listen(port).or_else(|err| {
-                warn!("{err:#}；改用其他端口，不在同一局域网的机器（Tailscale）将连不上本机");
-                listen(0)
+                let bound = bind_fallback(port)?;
+                warn!(
+                    "{err:#}；已改用端口 {}（已配对的新版 gitsync 会通过后台服务自动发现该端口）",
+                    bound.1
+                );
+                Ok::<_, anyhow::Error>(bound)
             })?
         }
     };
@@ -141,12 +145,35 @@ pub fn start(git: &Git, port: Option<u16>, on_changed: OnChanged) -> Result<u16>
     Ok(port)
 }
 
+/// 默认端口不可用时，先在 20000–29999 内按 101 步进寻找可用端口（可快速跳出 Windows
+/// Hyper-V / WSL 按 100 个端口一段划分的系统保留段），都失败时再回退到 `listen(0)`。
+fn bind_fallback(default: u16) -> Result<(Vec<TcpListener>, u16)> {
+    for step in 1..=30u16 {
+        let port = 20_000 + ((default.saturating_sub(20_000) + step * 101) % 10_000);
+        if let Ok(bound) = listen(port) {
+            return Ok(bound);
+        }
+    }
+    listen(0)
+}
+
 /// 在 `port`（0 表示任意空闲端口）上同时监听 IPv6 和 IPv4，返回监听器和端口。
-/// 在 Linux 和 macOS 上，一个 `[::]` 套接字可同时接受两者；Windows 上只接受 IPv6，
-/// 所以只要第一个套接字没有占用 IPv4，就在同一端口上为 IPv4 单独创建一个。
+/// 在 Linux 和 macOS 上，一个 `[::]` 套接字可同时接受两者；Windows 上 `[::]` 只接受 IPv6，
+/// 因此在 Windows 上先确保 IPv4 绑定成功（避免 IPv4 端口被系统保留时静默退化成仅 IPv6），
+/// 再在同一端口上尽力绑定 IPv6。
 pub fn listen(port: u16) -> Result<(Vec<TcpListener>, u16)> {
     let v4 = |port| TcpListener::bind(SocketAddr::from(([0u8; 4], port)));
-    match TcpListener::bind(SocketAddr::from(([0u16; 8], port))) {
+    let v6 = |port| TcpListener::bind(SocketAddr::from(([0u16; 8], port)));
+    if cfg!(windows) {
+        let v4 = v4(port).map_err(|err| anyhow!("监听 TCP 端口 {port} 失败：{}", io_text(&err)))?;
+        let port = v4.local_addr()?.port();
+        let mut listeners = vec![v4];
+        if let Ok(v6) = v6(port) {
+            listeners.push(v6);
+        }
+        return Ok((listeners, port));
+    }
+    match v6(port) {
         Ok(v6) => {
             let port = v6.local_addr()?.port();
             let mut listeners = vec![v6];

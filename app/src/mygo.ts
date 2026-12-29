@@ -133,6 +133,13 @@ export const GitSync = {
   overview(): Promise<Overview> {
     return call("GitSync.Overview");
   },
+  /**
+   * Remove 停止并从同步列表中移除这些目录，同时通知关联的机器取消关联（不删除本地文件）。
+   * 窗口中途关闭时也执行完，避免只改了一边。
+   */
+  remove(ids: number[]): Promise<void> {
+    return call("GitSync.Remove", ids);
+  },
   /** SetAutostart 设置本机 CLI 是否随系统启动。 */
   setAutostart(enabled: boolean): Promise<void> {
     return call("GitSync.SetAutostart", enabled);

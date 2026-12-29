@@ -38,6 +38,12 @@ func (GitSync) SetEnabled(ctx context.Context, ids []int, enabled bool) error {
 	return gitsync.SetEnabled(context.WithoutCancel(ctx), ids, enabled)
 }
 
+// Remove 停止并从同步列表中移除这些目录，同时通知关联的机器取消关联（不删除本地文件）。
+// 窗口中途关闭时也执行完，避免只改了一边。
+func (GitSync) Remove(ctx context.Context, ids []int) error {
+	return gitsync.Remove(context.WithoutCancel(ctx), ids)
+}
+
 // OpenFolder 在访达或资源管理器中打开目录。
 func (GitSync) OpenFolder(path string) error {
 	return mygo.Shell.OpenPath(filepath.FromSlash(path)) // git 在 Windows 上也用 /

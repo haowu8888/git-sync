@@ -115,3 +115,21 @@ esac`)
 		t.Fatalf("SetEnabled() = %v, want %q", err, want)
 	}
 }
+
+func TestRemoveReportsWhatGitsyncSays(t *testing.T) {
+	install(t, `case "$*" in
+"remove 2" | "remove 1 2") ;;
+"remove 3") printf '✗ pc：停止失败：连接超时\n错误：1 台机器未通知到，请在对方目录中运行 gitsync remove\n' >&2; exit 1 ;;
+*) exit 9 ;;
+esac`)
+	for _, ids := range [][]int{{2}, {1, 2}, {}} {
+		if err := Remove(t.Context(), ids); err != nil {
+			t.Fatal(ids, err)
+		}
+	}
+	err := Remove(t.Context(), []int{3})
+	want := "pc：停止失败：连接超时\n1 台机器未通知到，请在对方目录中运行 gitsync remove"
+	if err == nil || err.Error() != want {
+		t.Fatalf("Remove() = %v, want %q", err, want)
+	}
+}

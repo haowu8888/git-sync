@@ -134,6 +134,29 @@ func SetEnabled(ctx context.Context, ids []int, enabled bool) error {
 	return err
 }
 
+// Remove 停止并从同步列表中移除编号为 ids 的目录，同时通知关联的机器取消关联。
+// 不删除任何本地或远程文件。
+func Remove(ctx context.Context, ids []int) error {
+	if len(ids) == 0 {
+		return nil // 不带编号的 remove 会作用于当前目录
+	}
+	pending.Add(1)
+	defer pending.Done()
+	switching.Lock()
+	defer switching.Unlock()
+	program, err := find()
+	if err != nil {
+		return errors.New("没有找到 gitsync")
+	}
+	args := make([]string, 0, 1+len(ids))
+	args = append(args, "remove")
+	for _, id := range ids {
+		args = append(args, strconv.Itoa(id))
+	}
+	_, err = run(ctx, switchTimeout*time.Duration(len(ids)), program, args...)
+	return err
+}
+
 // Program 返回 gitsync 可执行文件的完整路径。
 func Program() (string, error) { return find() }
 

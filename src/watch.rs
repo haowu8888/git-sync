@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use crate::apply::{fast_forward_branches, sync_peer, Plan, SyncReport};
 use crate::config::{gitsync_address, Config, Discovery, Peer, Transport};
 use crate::connect::notify;
+use crate::control;
 use crate::discovery::{gen, ipv6_note, repo_id, Announcement, Mdns, PeerEvent, Reach};
 use crate::fetch::{fetch_peer, remembered_peers};
 use crate::git::Git;
@@ -28,6 +29,9 @@ use crate::snapshot::{snapshot, Outcome};
 /// 记录当前拉取失败的对端及其原因，供 `gitsync status` / `gitsync list` 显示。
 /// 只在 `gitsync watch` 持有进程锁时可信。
 const PEER_ERRORS_FILE: &str = "gitsync-peers.toml";
+/// 记录当前 `gitsync watch` 实际监听的 TCP 端口，供本机后台服务响应跨网络对端的端口查询。
+/// 只在 `gitsync watch` 持有进程锁时可信。
+const SERVE_PORT_FILE: &str = "gitsync-serve.port";
 
 /// 对于会公布新内容的对端，仍然每隔这么久拉取一次，
 /// 以防公布信息丢失（mDNS 基于 UDP）。
@@ -52,6 +56,7 @@ pub fn watch(git: &Git, machine_id: &str, config: &Config, until_stdin_closes: b
         }
     };
     let _ = fs::remove_file(peer_errors_path(&git_dir));
+    let _ = fs::remove_file(serve_port_path(&git_dir));
     let workdir = git.workdir().canonicalize()?;
     let (tx, rx) = mpsc::channel::<DebounceEventResult>();
 
@@ -105,6 +110,9 @@ pub fn watch(git: &Git, machine_id: &str, config: &Config, until_stdin_closes: b
     let serving = match config.transport {
         Transport::Gitsync => match serve::start(git, config.serve.port, on_changed) {
             Ok(port) => {
+                if let Err(err) = replace_file(&serve_port_path(&git_dir), &port.to_string()) {
+                    warn!("记录监听端口失败：{err:#}");
+                }
                 info!("正在 TCP 端口 {port} 上为已配对的机器提供数据（gitsync 传输）");
                 Some(port)
             }
@@ -204,6 +212,7 @@ pub fn watch(git: &Git, machine_id: &str, config: &Config, until_stdin_closes: b
 fn stop(git_dir: &Path, announced: &OnceLock<Arc<Presence>>) {
     let _lock = repo_lock(git_dir).map_err(|err| warn!("停止时没能等待同步完成：{err:#}"));
     let _ = fs::remove_file(peer_errors_path(git_dir));
+    let _ = fs::remove_file(serve_port_path(git_dir));
     if let Some(presence) = announced.get() {
         presence.mdns.goodbye();
     }
@@ -369,6 +378,8 @@ struct Tracked {
     fallback: Option<Peer>,
     /// 当前正通过 mDNS 公布自己，因此新消息会自动到达。
     announced: bool,
+    /// 是否已向对方后台服务（7432）探测过本仓库的实际同步端口。
+    port_probed: bool,
     gen: Option<String>,
     next_fetch: Instant,
     /// 最近一次拉取失败的原因；拉取成功后清空。
@@ -401,6 +412,7 @@ impl PeerLoop {
                 peer,
                 is_static,
                 announced: false,
+                port_probed: false,
                 gen: None,
                 next_fetch: Instant::now(),
                 fetch_error: None,
@@ -455,9 +467,10 @@ impl PeerLoop {
             match self.peers.get_mut(&peer.name) {
                 Some(tracked) if tracked.is_static || tracked.fallback.as_ref() == Some(&peer) => {}
                 Some(tracked) => {
-                    // 正在使用旧的记住的地址时，换成新的。
-                    if tracked.fallback.as_ref() == Some(&tracked.peer) {
+                    // 正在使用记住的地址（含自动解析出的端口）时，换成新的 IP。
+                    if !tracked.announced {
                         tracked.peer = peer.clone();
+                        tracked.port_probed = false;
                         tracked.next_fetch = Instant::now();
                     }
                     tracked.fallback = Some(peer);
@@ -602,6 +615,7 @@ impl PeerLoop {
                                 is_static: false,
                                 fallback: None,
                                 announced: true,
+                                port_probed: false,
                                 gen: Some(found.gen),
                                 next_fetch: now,
                                 fetch_error: None,
@@ -624,6 +638,7 @@ impl PeerLoop {
                     info!("{name} 已离开局域网，改用 {}", fallback.url);
                     tracked.peer = fallback.clone();
                     tracked.announced = false;
+                    tracked.port_probed = false;
                     tracked.next_fetch = now;
                 } else {
                     info!("{name} 已离开局域网");
@@ -642,6 +657,25 @@ impl PeerLoop {
     /// 拉取一个对端并应用安全的部分。对端离线时只在离线和恢复时各报告一次；
     /// 等待中的状态（如“两边都改了”）只在开始时报告一次。
     fn sync(&mut self, name: &str) {
+        let should_probe = self.peers.get(name).is_some_and(|t| {
+            !t.is_static
+                && !t.announced
+                && !t.port_probed
+                && t.peer.url.starts_with("gitsync://")
+        });
+        if should_probe {
+            let current_url = self.peers[name].peer.url.clone();
+            let resolved = resolve_peer_url(&self.git, name, &current_url);
+            if let Some(tracked) = self.peers.get_mut(name) {
+                tracked.port_probed = true;
+                if let Some((port, url)) = resolved {
+                    if url != tracked.peer.url {
+                        info!("{name} 当前同步端口为 {port}，使用 {url}");
+                        tracked.peer.url = url;
+                    }
+                }
+            }
+        }
         let Some(peer) = self.peers.get(name).map(|t| t.peer.clone()) else {
             return;
         };
@@ -669,13 +703,41 @@ impl PeerLoop {
             }
             Err(err) => {
                 // 公布的局域网地址连不上（例如对端刚离开局域网）：改用记住的地址。
-                if let Some(fallback) = tracked.fallback.clone() {
-                    if fallback.url != tracked.peer.url {
-                        info!("{err:#}；改为尝试 {}", fallback.url);
-                        tracked.peer = fallback;
-                        tracked.announced = false;
-                        tracked.next_fetch = Instant::now();
-                        return;
+                if tracked.announced {
+                    if let Some(fallback) = tracked.fallback.clone() {
+                        if fallback.url != tracked.peer.url {
+                            info!("{err:#}；改为尝试 {}", fallback.url);
+                            tracked.peer = fallback;
+                            tracked.announced = false;
+                            tracked.port_probed = false;
+                            tracked.next_fetch = Instant::now();
+                            return;
+                        }
+                    }
+                }
+                // 跨网络对端可能换了端口（例如默认端口被 Windows 保留、或对方重启了 watch）：
+                // 向对方后台服务（7432）重新查询当前监听端口。
+                if !tracked.is_static
+                    && !tracked.announced
+                    && tracked.peer.url.starts_with("gitsync://")
+                {
+                    let current_url = tracked.peer.url.clone();
+                    match resolve_peer_url(&self.git, name, &current_url) {
+                        Some((port, url)) if url != current_url => {
+                            info!("{err:#}；查询到 {name} 当前同步端口为 {port}，改为尝试 {url}");
+                            tracked.peer.url = url;
+                            tracked.next_fetch = Instant::now();
+                            return;
+                        }
+                        Some(_) => {}
+                        None => {
+                            // 对方后台服务未运行或已切换回默认端口：下次轮询时回到默认端口重试。
+                            if let Some(fallback) = tracked.fallback.clone() {
+                                if fallback.url != tracked.peer.url {
+                                    tracked.peer = fallback;
+                                }
+                            }
+                        }
                     }
                 }
                 let reason = format_fetch_error(&err, name);
@@ -779,6 +841,38 @@ pub fn is_running(git: &Git) -> Result<bool> {
     ProcessLock::is_held(&git.git_dir()?, "watch")
 }
 
+/// 当前正在运行的 `gitsync watch` 实际监听的 TCP 端口（未运行或未监听时返回 `None`）。
+pub fn serving_port(git: &Git) -> Option<u16> {
+    let git_dir = git.git_dir().ok()?;
+    if !ProcessLock::is_held(&git_dir, "watch").unwrap_or(false) {
+        return None;
+    }
+    fs::read_to_string(serve_port_path(&git_dir))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&port| port > 0)
+}
+
+fn serve_port_path(git_dir: &Path) -> PathBuf {
+    git_dir.join(SERVE_PORT_FILE)
+}
+
+/// 向对端后台服务查询本仓库当前的同步端口，并替换 `url` 中的端口号。
+fn resolve_peer_url(git: &Git, machine: &str, url: &str) -> Option<(u16, String)> {
+    let repo = repo_id(git).ok()??;
+    let port = control::query_port(machine, &repo)?;
+    let resolved = replace_gitsync_port(url, port)?;
+    Some((port, resolved))
+}
+
+fn replace_gitsync_port(url: &str, port: u16) -> Option<String> {
+    let addr = gitsync_address(url).ok()?;
+    let (host, _) = addr.rsplit_once(':')?;
+    Some(format!("gitsync://{host}:{port}"))
+}
+
 /// 为本仓库运行的 `gitsync watch` 记录的各对端拉取错误。
 /// `watch` 未运行时返回空表，避免显示过期的连接错误。
 pub fn peer_errors(git: &Git) -> BTreeMap<String, String> {
@@ -872,10 +966,27 @@ fn only_ignored(git: &Git, workdir: &Path, git_dir: &Path, paths: &HashSet<&Path
 
 #[cfg(test)]
 mod tests {
-    use super::{format_fetch_error, is_relevant};
+    use super::{format_fetch_error, is_relevant, replace_gitsync_port};
     use crate::ui::brief;
     use anyhow::{anyhow, Context};
     use std::path::Path;
+
+    #[test]
+    fn replaces_gitsync_port_for_ipv4_ipv6_and_hostnames() {
+        assert_eq!(
+            replace_gitsync_port("gitsync://100.65.74.29:29992", 20093).as_deref(),
+            Some("gitsync://100.65.74.29:20093")
+        );
+        assert_eq!(
+            replace_gitsync_port("gitsync://[fd7a:115c:a1e0::1]:29992", 20093).as_deref(),
+            Some("gitsync://[fd7a:115c:a1e0::1]:20093")
+        );
+        assert_eq!(
+            replace_gitsync_port("gitsync://peer.ts.net:29992", 20093).as_deref(),
+            Some("gitsync://peer.ts.net:20093")
+        );
+        assert_eq!(replace_gitsync_port("ssh://user@host/repo", 20093), None);
+    }
 
     #[test]
     fn reacts_to_files_and_branch_moves_only() {

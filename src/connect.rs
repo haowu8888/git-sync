@@ -74,6 +74,18 @@ pub(crate) fn dial(
     max: usize,
     answer_timeout: Duration,
 ) -> Result<(ClientConnection, TcpStream, String)> {
+    dial_with_timeout(machine, addr, line, max, CONNECT_TIMEOUT, answer_timeout)
+}
+
+/// 与 [`dial`] 相同，但允许自定义 TCP 建连超时（用于非关键探测，避免对端离线时久等）。
+pub(crate) fn dial_with_timeout(
+    machine: &str,
+    addr: &str,
+    line: &str,
+    max: usize,
+    connect_timeout: Duration,
+    answer_timeout: Duration,
+) -> Result<(ClientConnection, TcpStream, String)> {
     let Some(key) = TrustList::load()?.key_for(machine).map(str::to_string) else {
         bail!("未与 {machine} 配对（gitsync pair）");
     };
@@ -84,10 +96,10 @@ pub(crate) fn dial(
         .with_context(|| format!("地址 {addr:?} 无效"))?
         .next()
         .with_context(|| format!("找不到 {addr:?} 对应的地址"))?;
-    let mut sock = TcpStream::connect_timeout(&target, CONNECT_TIMEOUT)
+    let mut sock = TcpStream::connect_timeout(&target, connect_timeout)
         .map_err(|err| anyhow!(unreachable(&err, machine, addr)))?;
     sock.set_read_timeout(Some(answer_timeout))?;
-    sock.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    sock.set_write_timeout(Some(connect_timeout))?;
 
     let verifier = Pinned::new(Accept::Key(key.clone()));
     let server = ServerName::try_from(SERVER_NAME).expect("valid name");

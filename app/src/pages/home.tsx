@@ -1,12 +1,21 @@
 // 首页：在「仓库同步」与「文件传输」之间切换，管理已配对电脑的同步目录与点对点文件传输。
 
-import { BookOpenIcon, CircleAlertIcon, DownloadIcon, FolderGit2Icon, FolderIcon, PlayIcon, RefreshCwIcon, SendIcon, SettingsIcon, SquareIcon } from 'lucide-react'
+import { BookOpenIcon, CircleAlertIcon, DownloadIcon, FolderGit2Icon, FolderIcon, PlayIcon, RefreshCwIcon, SendIcon, SettingsIcon, SquareIcon, Trash2Icon } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 
 import { GuideSheet } from '@/components/guide-sheet'
 import { TransferPanel } from '@/components/transfer-panel'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
@@ -301,7 +310,7 @@ function MachineTabs({ groups }: { groups: Group[] }) {
 
 /** 启动或停止当前标签中的全部目录。 */
 function SwitchAll({ folders }: { folders: Folder[] }) {
-  const busy = useGitSyncStore(state => folders.some(({ id }) => id in state.switching))
+  const busy = useGitSyncStore(state => folders.some(({ id }) => id in state.switching || id in state.removing))
   const setEnabled = useGitSyncStore(state => state.setEnabled)
   const run = (enabled: boolean) => () => {
     setEnabled(folders.map(({ id }) => id), enabled)
@@ -332,6 +341,9 @@ function FolderTable({ folders, machine }: { folders: Folder[], machine: string 
           {machine && <TableHead className="w-2/5">对方目录</TableHead>}
           <TableHead className="w-28">本机状态</TableHead>
           <TableHead className="w-16 text-right">同步</TableHead>
+          <TableHead className="w-12 text-right">
+            <span className="sr-only">移除</span>
+          </TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -344,11 +356,29 @@ function FolderTable({ folders, machine }: { folders: Folder[], machine: string 
 }
 
 function FolderRow({ folder, peer }: { folder: Folder, peer?: Link }) {
+  const [confirmRemove, setConfirmRemove] = useState(false)
   const target = useGitSyncStore(state => state.switching[folder.id])
+  const removing = useGitSyncStore(state => folder.id in state.removing)
   const setEnabled = useGitSyncStore(state => state.setEnabled)
+  const remove = useGitSyncStore(state => state.remove)
   const name = folder.path.split(/[\\/]/).filter(Boolean).at(-1) ?? folder.path
   const switching = target !== undefined
+  const busy = switching || removing
   const enabled = target ?? folder.enabled
+  const hasLinkedPeer = folder.machines.some(({ path }) => path !== '')
+
+  const handleConfirmRemove = () => {
+    setConfirmRemove(false)
+    remove([folder.id])
+      .then(() => {
+        toastManager.add({
+          type: 'success',
+          title: `已移除「${name}」`,
+          description: '已停止同步并从列表移除，本地文件未被删除',
+        })
+      })
+      .catch(reportError(`${name}：移除时出错`))
+  }
 
   return (
     <TableRow>
@@ -384,22 +414,61 @@ function FolderRow({ folder, peer }: { folder: Folder, peer?: Link }) {
         </TableCell>
       )}
       <TableCell>
-        {switching
-          ? <Badge variant="info">{target ? '正在启动' : '正在停止'}</Badge>
-          : <StateBadge {...folder} />}
+        {removing
+          ? <Badge variant="info">正在移除</Badge>
+          : switching
+            ? <Badge variant="info">{target ? '正在启动' : '正在停止'}</Badge>
+            : <StateBadge {...folder} />}
       </TableCell>
       <TableCell className="text-right">
         <Switch
           aria-label={`同步 ${name}`}
-          title={folder.machines.some(({ path }) => path !== '')
+          title={hasLinkedPeer
             ? '关联的电脑一起启动或停止'
             : undefined}
           checked={enabled}
-          disabled={switching}
+          disabled={busy}
           onCheckedChange={next => {
             setEnabled([folder.id], next).catch(reportError(`${name}：${next ? '启动' : '停止'}时出错`))
           }}
         />
+      </TableCell>
+      <TableCell className="text-right">
+        <Tooltip>
+          <TooltipTrigger
+            render={(
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label={`移除 ${name}`}
+                disabled={busy}
+                className="text-muted-foreground hover:text-destructive"
+                onClick={() => setConfirmRemove(true)}
+              />
+            )}
+          >
+            <Trash2Icon aria-hidden="true" />
+          </TooltipTrigger>
+          <TooltipPopup>从同步列表移除</TooltipPopup>
+        </Tooltip>
+
+        <AlertDialog open={confirmRemove} onOpenChange={setConfirmRemove}>
+          <AlertDialogPopup>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{`移除同步目录「${name}」？`}</AlertDialogTitle>
+              <AlertDialogDescription>
+                {hasLinkedPeer
+                  ? `将停止 ${folder.path} 的同步并从列表移除，同时通知关联电脑取消对应关系。不会删除本地或对方的任何文件，之后可随时重新关联同步。`
+                  : `将停止 ${folder.path} 的同步并从列表移除。不会删除本地文件，之后可随时重新添加。`}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogClose render={<Button variant="outline" />}>取消</AlertDialogClose>
+              <Button variant="destructive" onClick={handleConfirmRemove}>移除</Button>
+            </AlertDialogFooter>
+          </AlertDialogPopup>
+        </AlertDialog>
       </TableCell>
     </TableRow>
   )
