@@ -115,18 +115,40 @@ pub fn request(
     }
 }
 
-/// 向 `machine` 的后台服务（默认端口 7432）查询仓库 `repo` 当前实际监听的同步端口。
-/// 对端未运行后台服务、版本过旧、离线或该仓库未在同步时返回 `None`。
-pub fn query_port(machine: &str, repo: &str) -> Option<u16> {
-    let trusted = TrustList::load().ok()?;
-    let peer = trusted.peers.iter().find(|p| p.machine == machine)?;
-    let host = peer.host.as_deref()?;
+/// 查询对方后台服务（7432）某仓库同步端口的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortQuery {
+    /// 对方确认了该目录当前实际监听的同步端口。
+    Port(u16),
+    /// 对方后台服务在线，但明确告知该目录当前未在同步（此时不可回退到默认端口，
+    /// 以免串连到对方同一仓库的另一个副本）。
+    NotRunning(String),
+    /// 对方离线、未运行后台服务，或版本过旧不支持端口查询：可沿用默认端口。
+    Unavailable,
+}
+
+/// 向 `machine` 的后台服务（默认端口 7432）查询仓库 `repo`（及可选关联目录 `target_path`）
+/// 当前实际监听的同步端口。
+pub fn query_port(machine: &str, repo: &str, target_path: Option<&str>) -> PortQuery {
+    let Ok(trusted) = TrustList::load() else {
+        return PortQuery::Unavailable;
+    };
+    let Some(peer) = trusted.peers.iter().find(|p| p.machine == machine) else {
+        return PortQuery::Unavailable;
+    };
+    let Some(host) = peer.host.as_deref() else {
+        return PortQuery::Unavailable;
+    };
     let port = port("GITSYNC_PEER_CONTROL_PORT");
     let addr = match host.parse::<IpAddr>() {
         Ok(IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
         _ => format!("{host}:{port}"),
     };
-    let line = format!("{PORT_PREFIX}{repo}\n");
+    let target = target_path.filter(|p| !p.is_empty() && !p.contains(['\t', '\n', '\r']));
+    let line = match target {
+        Some(path) => format!("{PORT_PREFIX}{repo}\t{path}\n"),
+        None => format!("{PORT_PREFIX}{repo}\n"),
+    };
     let (.., answer) = match dial_with_timeout(
         machine,
         &addr,
@@ -138,15 +160,24 @@ pub fn query_port(machine: &str, repo: &str) -> Option<u16> {
         Ok(reply) => reply,
         Err(err) => {
             debug!("查询 {machine} 的仓库端口失败：{err:#}");
-            return None;
+            return PortQuery::Unavailable;
         }
     };
-    answer
-        .strip_prefix("ok ")?
-        .trim()
-        .parse::<u16>()
-        .ok()
+    if let Some(port) = answer
+        .strip_prefix("ok ")
+        .and_then(|s| s.trim().parse::<u16>().ok())
         .filter(|&p| p > 0)
+    {
+        return PortQuery::Port(port);
+    }
+    // 兼容 0.8.10：旧版端口查询只接受 `gitsync/1 port <repo>`，不认识 `\t<path>`。
+    if target.is_some() && answer.trim() == "error 不支持的请求" {
+        return query_port(machine, repo, None);
+    }
+    if let Some(reason) = answer.strip_prefix("error not-running ") {
+        return PortQuery::NotRunning(reason.trim().to_string());
+    }
+    PortQuery::Unavailable
 }
 
 /// 开始监听并在后台处理请求，返回端口号。
@@ -244,8 +275,13 @@ fn answer_transfer(
     transfer::handle_session(visitor.conn, visitor.sock, &visitor.machine)
 }
 
-/// 查找本机正在同步仓库 `repo` 的实际 TCP 端口。
-fn handle_port(repo: &str) -> Result<u16> {
+/// 查找本机正在同步仓库 `repo`（及可选指定目录 `target_path`）的实际 TCP 端口。
+fn handle_port(payload: &str) -> Result<u16> {
+    let (repo, target_path) = match payload.split_once('\t') {
+        Some((repo, path)) if !path.is_empty() => (repo, Some(path)),
+        Some((repo, _)) => (repo, None),
+        None => (payload, None),
+    };
     if !((1..=64).contains(&repo.len()) && repo.bytes().all(|b| b.is_ascii_hexdigit())) {
         bail!("不支持的请求");
     }
@@ -265,6 +301,22 @@ fn handle_port(repo: &str) -> Result<u16> {
             }
         }
     }
+    if let Some(target) = target_path {
+        let matched = candidates
+            .iter()
+            .find(|path| same_folder_path(path, target))
+            .map(String::as_str)
+            .unwrap_or(target);
+        if Path::new(matched).is_dir() {
+            let git = Git::new(matched);
+            if let Some(port) = watch::serving_port(&git) {
+                if repo_id(&git).ok().flatten().as_deref() == Some(repo) {
+                    return Ok(port);
+                }
+            }
+        }
+        bail!("not-running 对方未启动该目录的同步（{target}）");
+    }
     for path in candidates {
         if !Path::new(&path).is_dir() {
             continue;
@@ -278,6 +330,16 @@ fn handle_port(repo: &str) -> Result<u16> {
         }
     }
     bail!("对方没有在同步这个仓库")
+}
+
+fn same_folder_path(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_string();
+    let (a, b) = (norm(a), norm(b));
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
 }
 
 /// 执行 `machine` 发来的请求，返回本机的目录。
@@ -305,6 +367,7 @@ fn handle(line: &str, machine: &str) -> Result<String> {
         if repo_id(&git)?.as_deref() != Some(repo) {
             bail!("两边不是同一个仓库，请从同一处克隆");
         }
+        watch::check_worktree_conflict(&git)?;
         let path = folder_path(&git)?;
         Service::remove_legacy(&git)?;
         Folders::update(|folders| {
@@ -325,7 +388,9 @@ fn handle(line: &str, machine: &str) -> Result<String> {
         bail!("对方目录未关联，请重新运行 gitsync link");
     }
     if action == Action::Start {
-        Service::remove_legacy(&Git::new(ours))?;
+        let git = Git::new(ours);
+        watch::check_worktree_conflict(&git)?;
+        Service::remove_legacy(&git)?;
     }
     Folders::update(|folders| {
         // 本机可能刚刚移除了它，或取消了关联。

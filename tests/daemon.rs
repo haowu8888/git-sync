@@ -520,3 +520,104 @@ fn cross_network_peer_discovers_fallback_port_via_daemon() {
             == "hello via daemon port query\n"
     });
 }
+
+#[test]
+fn two_clones_of_same_repo_sync_independently_without_crossing_ports() {
+    let laptop_port = free_port();
+    let desktop_port = free_port();
+    let mut laptop = Machine::new(laptop_port, desktop_port);
+    let mut desktop = Machine::new(desktop_port, laptop_port);
+    laptop.trust("desktop", &desktop);
+    desktop.trust("laptop", &laptop);
+
+    let (origin_dir, _) = repo();
+    let (laptop_a_dir, laptop_a_git) = clone_of(origin_dir.path());
+    let (laptop_b_dir, laptop_b_git) = clone_of(origin_dir.path());
+    let (desktop_a_dir, desktop_a_git) = clone_of(origin_dir.path());
+    let (desktop_b_dir, desktop_b_git) = clone_of(origin_dir.path());
+
+    // 让两个副本分别切到不同分支，验证彼此不会串端口或串分支。
+    for git in [&laptop_b_git, &desktop_b_git] {
+        git.run(&["checkout", "-q", "-b", "branch-b"]).unwrap();
+    }
+
+    for git in [&laptop_a_git, &laptop_b_git] {
+        write_config_in(
+            laptop.home.path(),
+            git,
+            "machine_id = \"laptop\"\ndiscovery = \"static\"\npoll_interval_secs = 1\ndebounce_ms = 50\n",
+        );
+    }
+    for git in [&desktop_a_git, &desktop_b_git] {
+        write_config_in(
+            desktop.home.path(),
+            git,
+            "machine_id = \"desktop\"\ndiscovery = \"static\"\npoll_interval_secs = 1\ndebounce_ms = 50\n",
+        );
+    }
+
+    laptop.start_daemon();
+    desktop.start_daemon();
+
+    laptop.ok(
+        laptop_a_dir.path(),
+        &["link", "desktop", desktop_a_dir.path().to_str().unwrap()],
+    );
+    laptop.ok(
+        laptop_b_dir.path(),
+        &["link", "desktop", desktop_b_dir.path().to_str().unwrap()],
+    );
+    wait_until("all four watches running", || {
+        is_running(&laptop_a_git).unwrap()
+            && is_running(&laptop_b_git).unwrap()
+            && is_running(&desktop_a_git).unwrap()
+            && is_running(&desktop_b_git).unwrap()
+    });
+
+    write(desktop_a_dir.path(), "only_a.txt", "from desktop A\n");
+    write(desktop_b_dir.path(), "only_b.txt", "from desktop B\n");
+    wait_until("laptop A and B each receive their own clone's file", || {
+        fs::read_to_string(laptop_a_dir.path().join("only_a.txt"))
+            .map(|s| s.replace("\r\n", "\n"))
+            .unwrap_or_default()
+            == "from desktop A\n"
+            && fs::read_to_string(laptop_b_dir.path().join("only_b.txt"))
+                .map(|s| s.replace("\r\n", "\n"))
+                .unwrap_or_default()
+                == "from desktop B\n"
+    });
+    assert!(!laptop_a_dir.path().join("only_b.txt").exists());
+    assert!(!laptop_b_dir.path().join("only_a.txt").exists());
+
+    write(laptop_b_dir.path(), "reply_b.txt", "from laptop B\n");
+    wait_until("desktop B receives reply from laptop B", || {
+        fs::read_to_string(desktop_b_dir.path().join("reply_b.txt"))
+            .map(|s| s.replace("\r\n", "\n"))
+            .unwrap_or_default()
+            == "from laptop B\n"
+    });
+    assert!(!desktop_a_dir.path().join("reply_b.txt").exists());
+}
+
+#[test]
+fn git_worktree_cannot_sync_simultaneously_with_main_repo() {
+    let laptop_port = free_port();
+    let mut laptop = Machine::new(laptop_port, free_port());
+    let (main_dir, main_git) = repo();
+    let wt_parent = TempDir::new().unwrap();
+    let wt_dir = wt_parent.path().join("wt");
+    main_git
+        .run(&["worktree", "add", "-q", "-b", "wt-branch", wt_dir.to_str().unwrap()])
+        .unwrap();
+
+    laptop.start_daemon();
+    laptop.ok(main_dir.path(), &["start", "."]);
+    wait_until("main repo running", || is_running(&main_git).unwrap());
+
+    let out = laptop.run(&wt_dir, &["start", "."]);
+    assert!(
+        !out.status.success() && text(&out).contains("git worktree"),
+        "expected worktree conflict error, got: {}",
+        text(&out)
+    );
+}

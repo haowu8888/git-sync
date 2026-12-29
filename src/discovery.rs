@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::config::{Config, Peer};
@@ -36,12 +37,20 @@ pub struct Announcement {
     pub machine: String,
     /// 仓库的第一个提交：只有同一项目的对端才会匹配。
     pub repo: String,
+    /// 目录路径的不透明短哈希，用于在局域网中区分同一台机器上同一仓库的多个独立副本。
+    pub folder_tag: Option<String>,
     /// 对端如何从本机拉取。
     pub reach: Reach,
     /// ssh 端口，或 gitsync 传输的监听端口。
     pub port: u16,
     /// 本机的分支或快照有变化时，它就会变化。
     pub gen: String,
+}
+
+/// 目录路径的短哈希（12 位十六进制），区分同一机器上同一仓库的不同副本而不暴露真实路径。
+pub fn folder_tag(path: &str) -> String {
+    let digest = Sha256::digest(path.as_bytes());
+    digest[..6].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// 对端从本机拉取的方式。
@@ -106,6 +115,7 @@ impl Announcement {
         Ok(Some(Self {
             machine: machine_id.to_string(),
             repo,
+            folder_tag: git.top_path().ok().map(|p| folder_tag(&p)),
             reach: reach.clone(),
             port,
             gen: gen(git, machine_id)?,
@@ -114,7 +124,10 @@ impl Announcement {
 
     fn instance_name(&self) -> String {
         let repo = &self.repo[..self.repo.len().min(12)];
-        instance_label(&format!("{}-{repo}", self.machine))
+        match &self.folder_tag {
+            Some(tag) => instance_label(&format!("{}-{repo}-{tag}", self.machine)),
+            None => instance_label(&format!("{}-{repo}", self.machine)),
+        }
     }
 
     fn txt(&self) -> HashMap<String, String> {
@@ -123,6 +136,9 @@ impl Announcement {
             ("repo".into(), self.repo.clone()),
             ("gen".into(), self.gen.clone()),
         ]);
+        if let Some(tag) = &self.folder_tag {
+            txt.insert("folder".into(), tag.clone());
+        }
         match &self.reach {
             Reach::Ssh { user, path } => {
                 txt.insert("transport".into(), "ssh".into());
@@ -145,6 +161,8 @@ pub struct Found {
     pub gen: String,
     /// 对于 gitsync 传输的对端：它自称拥有的密钥（仅作提示）。
     pub key_hint: Option<String>,
+    /// 对端目录路径的短哈希（用于区分同一台机器上同一仓库的多个副本）。
+    pub folder_tag: Option<String>,
     /// mDNS 实例名，用于识别它的下线。
     pub fullname: String,
 }
@@ -218,10 +236,15 @@ pub fn parse(
             host_key_alias: Some(host_key_alias(machine)),
         }
     };
+    let folder_tag = txt
+        .get("folder")
+        .filter(|tag| (1..=32).contains(&tag.len()) && tag.bytes().all(|b| b.is_ascii_hexdigit()))
+        .cloned();
     Ok(Found {
         peer,
         gen: gen.to_string(),
         key_hint,
+        folder_tag,
         fullname: fullname.to_string(),
     })
 }
@@ -675,6 +698,7 @@ mod tests {
         let mut a = Announcement {
             machine: "laptop".into(),
             repo: "abc".into(),
+            folder_tag: Some(folder_tag("/r")),
             reach: Reach::Gitsync { key: "K".into() },
             port: 7431,
             gen: "1".into(),

@@ -34,6 +34,7 @@ pub struct Git {
 struct Places {
     top: OnceLock<String>,
     git_dir: OnceLock<PathBuf>,
+    common_dir: OnceLock<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -427,6 +428,21 @@ impl Git {
         }
         let dir = self.run(&["rev-parse", "--absolute-git-dir"])?;
         Ok(self.places.git_dir.get_or_init(|| dir.into()).clone())
+    }
+
+    /// 共享的 `.git` 目录（普通仓库与 [`Git::git_dir`] 相同；git worktree 返回主仓库的 `.git`）。
+    pub fn git_common_dir(&self) -> Result<PathBuf> {
+        if let Some(dir) = self.places.common_dir.get() {
+            return Ok(dir.clone());
+        }
+        let raw = self.run(&["rev-parse", "--git-common-dir"])?;
+        let path = PathBuf::from(&raw);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.workdir.join(path)
+        };
+        Ok(self.places.common_dir.get_or_init(|| path).clone())
     }
 
     fn output(&self, args: &[&str], envs: &[(&str, &str)]) -> Result<Output> {

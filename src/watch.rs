@@ -17,9 +17,12 @@ use tracing::{debug, info, warn};
 use crate::apply::{fast_forward_branches, sync_peer, Plan, SyncReport};
 use crate::config::{gitsync_address, Config, Discovery, Peer, Transport};
 use crate::connect::notify;
-use crate::control;
-use crate::discovery::{gen, ipv6_note, repo_id, Announcement, Mdns, PeerEvent, Reach};
+use crate::control::{self, PortQuery};
+use crate::discovery::{
+    folder_tag, gen, ipv6_note, repo_id, Announcement, Mdns, PeerEvent, Reach,
+};
 use crate::fetch::{fetch_peer, remembered_peers};
+use crate::folders::{folder_path, Folders};
 use crate::git::Git;
 use crate::identity::Identity;
 use crate::lock::{replace_file, repo_lock, ProcessLock};
@@ -48,11 +51,19 @@ pub fn watch(git: &Git, machine_id: &str, config: &Config, until_stdin_closes: b
     let poll = Duration::from_secs(config.poll_interval_secs);
     // 使用规范化路径，以便与监听事件中的路径比较。
     let git_dir = git.git_dir()?.canonicalize()?;
+    let common_dir = git.git_common_dir()?.canonicalize()?;
     // 每个仓库只允许一个监听进程：两个会在局域网中公布相同的名字。
     let _lock = match ProcessLock::acquire(&git_dir, "watch")? {
         Some(lock) => lock,
         None => {
             bail!("本仓库已有 gitsync watch 在运行（可能是后台服务，用 `gitsync status` 查看）")
+        }
+    };
+    // 同一个 Git 仓库的不同 worktree 共用 .git/refs，同时同步会互相覆盖快照。
+    let _repo_lock = match ProcessLock::acquire(&common_dir, "repo-watch")? {
+        Some(lock) => lock,
+        None => {
+            bail!("同一 Git 仓库的另一个工作树（git worktree）正在同步；共用 .git/refs 会互相覆盖快照，请改用独立的 git clone 或先停止另一个工作树")
         }
     };
     let _ = fs::remove_file(peer_errors_path(&git_dir));
@@ -380,6 +391,8 @@ struct Tracked {
     announced: bool,
     /// 是否已向对方后台服务（7432）探测过本仓库的实际同步端口。
     port_probed: bool,
+    /// 最近一次记录的对方关联目录路径（变化时重新向 7432 查询端口）。
+    linked_path: Option<String>,
     gen: Option<String>,
     next_fetch: Instant,
     /// 最近一次拉取失败的原因；拉取成功后清空。
@@ -413,6 +426,7 @@ impl PeerLoop {
                 is_static,
                 announced: false,
                 port_probed: false,
+                linked_path: None,
                 gen: None,
                 next_fetch: Instant::now(),
                 fetch_error: None,
@@ -589,6 +603,14 @@ impl PeerLoop {
             }
             PeerEvent::Found(found) => {
                 let name = found.peer.name.clone();
+                if let (Some(linked), Some(tag)) =
+                    (linked_peer_path(&self.git, &name), &found.folder_tag)
+                {
+                    if folder_tag(&linked) != *tag {
+                        debug!("忽略 {name} 的局域网公布：对应的是同一仓库的另一个副本");
+                        return;
+                    }
+                }
                 match self.peers.get_mut(&name) {
                     Some(tracked) => {
                         if !tracked.is_static && tracked.peer.url != found.peer.url {
@@ -616,6 +638,7 @@ impl PeerLoop {
                                 fallback: None,
                                 announced: true,
                                 port_probed: false,
+                                linked_path: None,
                                 gen: Some(found.gen),
                                 next_fetch: now,
                                 fetch_error: None,
@@ -657,21 +680,46 @@ impl PeerLoop {
     /// 拉取一个对端并应用安全的部分。对端离线时只在离线和恢复时各报告一次；
     /// 等待中的状态（如“两边都改了”）只在开始时报告一次。
     fn sync(&mut self, name: &str) {
-        let should_probe = self.peers.get(name).is_some_and(|t| {
-            !t.is_static
-                && !t.announced
-                && !t.port_probed
-                && t.peer.url.starts_with("gitsync://")
-        });
+        let linked = linked_peer_path(&self.git, name);
+        let should_probe = if let Some(tracked) = self.peers.get_mut(name) {
+            if tracked.linked_path != linked {
+                tracked.linked_path = linked.clone();
+                tracked.port_probed = false;
+            }
+            !tracked.is_static
+                && !tracked.announced
+                && !tracked.port_probed
+                && tracked.peer.url.starts_with("gitsync://")
+        } else {
+            return;
+        };
         if should_probe {
             let current_url = self.peers[name].peer.url.clone();
-            let resolved = resolve_peer_url(&self.git, name, &current_url);
-            if let Some(tracked) = self.peers.get_mut(name) {
-                tracked.port_probed = true;
-                if let Some((port, url)) = resolved {
-                    if url != tracked.peer.url {
-                        info!("{name} 当前同步端口为 {port}，使用 {url}");
-                        tracked.peer.url = url;
+            match resolve_peer_port(&self.git, name, &current_url, linked.as_deref()) {
+                PortResolution::Url(port, url) => {
+                    if let Some(tracked) = self.peers.get_mut(name) {
+                        tracked.port_probed = true;
+                        if url != tracked.peer.url {
+                            info!("{name} 当前同步端口为 {port}，使用 {url}");
+                            tracked.peer.url = url;
+                        }
+                    }
+                }
+                PortResolution::NotRunning(reason) => {
+                    if let Some(tracked) = self.peers.get_mut(name) {
+                        tracked.next_fetch = Instant::now() + self.poll;
+                        let msg = format!("对方未运行（{reason}）");
+                        if tracked.fetch_error.as_deref() != Some(msg.as_str()) {
+                            warn!("{name}：{msg}（会继续自动重试，不再重复提示）");
+                            tracked.fetch_error = Some(msg);
+                            self.save_peer_errors();
+                        }
+                    }
+                    return;
+                }
+                PortResolution::Unavailable => {
+                    if let Some(tracked) = self.peers.get_mut(name) {
+                        tracked.port_probed = true;
                     }
                 }
             }
@@ -715,24 +763,36 @@ impl PeerLoop {
                         }
                     }
                 }
-                // 跨网络对端可能换了端口（例如默认端口被 Windows 保留、或对方重启了 watch）：
-                // 向对方后台服务（7432）重新查询当前监听端口。
+                // 跨网络对端可能换了端口（例如默认端口被 Windows 保留、同一仓库多个副本、或重启了 watch）：
+                // 向对方后台服务（7432）重新查询该目录当前监听的端口。
                 if !tracked.is_static
                     && !tracked.announced
                     && tracked.peer.url.starts_with("gitsync://")
                 {
                     let current_url = tracked.peer.url.clone();
-                    match resolve_peer_url(&self.git, name, &current_url) {
-                        Some((port, url)) if url != current_url => {
+                    match resolve_peer_port(&self.git, name, &current_url, linked.as_deref()) {
+                        PortResolution::Url(port, url) if url != current_url => {
                             info!("{err:#}；查询到 {name} 当前同步端口为 {port}，改为尝试 {url}");
                             tracked.peer.url = url;
                             tracked.next_fetch = Instant::now();
                             return;
                         }
-                        Some(_) => {}
-                        None => {
-                            // 对方后台服务未运行或已切换回默认端口：下次轮询时回到默认端口重试。
-                            if let Some(fallback) = tracked.fallback.clone() {
+                        PortResolution::Url(_, _) => {}
+                        PortResolution::NotRunning(reason) => {
+                            tracked.port_probed = false;
+                            let msg = format!("对方未运行（{reason}）");
+                            if tracked.fetch_error.as_deref() != Some(msg.as_str()) {
+                                warn!("{name}：{msg}（会继续自动重试，不再重复提示）");
+                                tracked.fetch_error = Some(msg);
+                                self.save_peer_errors();
+                            }
+                            return;
+                        }
+                        PortResolution::Unavailable => {
+                            // 已明确关联目录时，下次轮询先重新向 7432 查询，避免误连同仓库其他副本。
+                            if linked.is_some() {
+                                tracked.port_probed = false;
+                            } else if let Some(fallback) = tracked.fallback.clone() {
                                 if fallback.url != tracked.peer.url {
                                     tracked.peer = fallback;
                                 }
@@ -836,6 +896,46 @@ fn all_refs(git: &Git) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+/// 检查是否已有同一 Git 仓库的另一个 worktree 正在同步或已启用。
+/// 同一仓库的多个 worktree 共用 `.git/refs/`，同时同步会互相覆盖快照。
+pub fn check_worktree_conflict(git: &Git) -> Result<()> {
+    let git_dir = git.git_dir()?.canonicalize()?;
+    let common_dir = git.git_common_dir()?.canonicalize()?;
+    if let Ok(folders) = Folders::load() {
+        for folder in folders.folders.iter().filter(|f| f.enabled) {
+            if !Path::new(&folder.path).is_dir() {
+                continue;
+            }
+            let other = Git::new(&folder.path);
+            let Ok(other_git_dir) = other.git_dir().and_then(|p| Ok(p.canonicalize()?)) else {
+                continue;
+            };
+            if other_git_dir == git_dir {
+                continue;
+            }
+            if other
+                .git_common_dir()
+                .and_then(|p| Ok(p.canonicalize()?))
+                .ok()
+                .as_deref()
+                == Some(common_dir.as_path())
+            {
+                bail!(
+                    "与 {} 共用同一个 Git 仓库（git worktree），不能同时同步；请改用独立的 git clone，或先停止 {}",
+                    folder.path,
+                    folder.path
+                );
+            }
+        }
+    }
+    if ProcessLock::is_held(&common_dir, "repo-watch").unwrap_or(false)
+        && !ProcessLock::is_held(&git_dir, "watch").unwrap_or(false)
+    {
+        bail!("同一 Git 仓库的另一个工作树（git worktree）正在同步；共用 .git/refs 会互相覆盖快照，请改用独立的 git clone 或先停止另一个工作树");
+    }
+    Ok(())
+}
+
 /// 当前正有 `gitsync watch` 为本仓库运行时返回 true。
 pub fn is_running(git: &Git) -> Result<bool> {
     ProcessLock::is_held(&git.git_dir()?, "watch")
@@ -859,12 +959,37 @@ fn serve_port_path(git_dir: &Path) -> PathBuf {
     git_dir.join(SERVE_PORT_FILE)
 }
 
-/// 向对端后台服务查询本仓库当前的同步端口，并替换 `url` 中的端口号。
-fn resolve_peer_url(git: &Git, machine: &str, url: &str) -> Option<(u16, String)> {
-    let repo = repo_id(git).ok()??;
-    let port = control::query_port(machine, &repo)?;
-    let resolved = replace_gitsync_port(url, port)?;
-    Some((port, resolved))
+/// 本仓库在 `folders.toml` 中与 `machine` 关联的对方目录（如果有）。
+fn linked_peer_path(git: &Git, machine: &str) -> Option<String> {
+    let ours = folder_path(git).ok()?;
+    let folders = Folders::load().ok()?;
+    Some(folders.get(&ours)?.link(machine)?.path.clone())
+}
+
+enum PortResolution {
+    Url(u16, String),
+    NotRunning(String),
+    Unavailable,
+}
+
+/// 向对端后台服务查询本仓库（及关联目录）当前的同步端口，并替换 `url` 中的端口号。
+fn resolve_peer_port(
+    git: &Git,
+    machine: &str,
+    url: &str,
+    target_path: Option<&str>,
+) -> PortResolution {
+    let Some(repo) = repo_id(git).ok().flatten() else {
+        return PortResolution::Unavailable;
+    };
+    match control::query_port(machine, &repo, target_path) {
+        PortQuery::Port(port) => match replace_gitsync_port(url, port) {
+            Some(resolved) => PortResolution::Url(port, resolved),
+            None => PortResolution::Unavailable,
+        },
+        PortQuery::NotRunning(reason) => PortResolution::NotRunning(reason),
+        PortQuery::Unavailable => PortResolution::Unavailable,
+    }
 }
 
 fn replace_gitsync_port(url: &str, port: u16) -> Option<String> {

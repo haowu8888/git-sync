@@ -793,7 +793,11 @@ fn switch(paths: &[String], action: Action, local: bool) -> Result<()> {
     let start = action == Action::Start;
     let prepare = |path: &str| {
         if Path::new(path).is_dir() {
-            Service::remove_legacy(&Git::new(path))?;
+            let git = Git::new(path);
+            if start {
+                watch::check_worktree_conflict(&git)?;
+            }
+            Service::remove_legacy(&git)?;
         } else if start {
             bail!("目录不存在：{path}");
         }
@@ -1015,6 +1019,7 @@ fn link(dir: &Path, args: &[String]) -> Result<()> {
     let Some(repo) = repo_id(&git)? else {
         bail!("本仓库还没有提交，请先提交一次");
     };
+    watch::check_worktree_conflict(&git)?;
     Service::remove_legacy(&git)?;
     // 先让对方确认：对方拒绝时两边都不会留下记录。
     let theirs = control::request(machine, Action::Link, &repo, theirs, &ours)?;
