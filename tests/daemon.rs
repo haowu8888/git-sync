@@ -221,9 +221,30 @@ fn linked_folders_start_and_stop_together() {
     wait_until("both to stop", || both(false));
     let folder = &json()["folders"][0];
     assert_eq!(
-        (&folder["enabled"], &folder["tone"]),
-        (&false.into(), &"off".into())
+        (&folder["enabled"], &folder["tone"], &folder["state"]),
+        (&false.into(), &"off".into(), &"已停止".into())
     );
+    assert_eq!(
+        (&folder["machines"][0]["tone"], &folder["machines"][0]["state"]),
+        (&"off".into(), &"已停止".into()),
+        "{folder}"
+    );
+
+    // 已停止的目录在本地继续改动文件时，list 中的对端状态保持“已停止”，不随本地改动跳变。
+    write(desk_dir.path(), "local_while_stopped.txt", "only local\n");
+    let folder = &json()["folders"][0];
+    assert_eq!(
+        (&folder["tone"], &folder["state"]),
+        (&"off".into(), &"已停止".into()),
+        "{folder}"
+    );
+    assert_eq!(
+        (&folder["machines"][0]["tone"], &folder["machines"][0]["state"]),
+        (&"off".into(), &"已停止".into()),
+        "{folder}"
+    );
+    fs::remove_file(desk_dir.path().join("local_while_stopped.txt")).unwrap();
+
     desktop.ok(desk_dir.path(), &["repo", "start"]);
     wait_until("both to start again", || both(true));
 

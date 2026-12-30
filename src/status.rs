@@ -197,14 +197,11 @@ fn watcher(git: &Git) -> (Tone, &'static str) {
     let daemon = daemon::is_running().unwrap_or(false);
     match (running, enabled, daemon) {
         (true, true, true) => (Tone::Good, "运行中"),
-        (false, true, true)
-            if folder_path(git).is_ok_and(|path| daemon::needs_permission(&path)) =>
-        {
-            (Tone::Bad, permission_text())
-        }
-        (false, true, true) => (Tone::Busy, "启动中（未恢复请看日志）"),
-        (false, true, false) => (Tone::Bad, "服务未运行（gitsync start .）"),
-        (false, false, _) => (Tone::Off, "已停止（gitsync start .）"),
+        (false, ..) => stopped_watcher_with(
+            enabled,
+            daemon,
+            folder_path(git).is_ok_and(|path| daemon::needs_permission(&path)),
+        ),
         // 只在这时检查旧版服务：要运行系统工具。
         (true, ..)
             if Service::legacy(git)
@@ -214,6 +211,26 @@ fn watcher(git: &Git) -> (Tone, &'static str) {
             (Tone::Warn, "旧版服务运行中（gitsync start . 可更新）")
         }
         (true, ..) => (Tone::Good, "运行中（终端）"),
+    }
+}
+
+/// `gitsync watch` 未运行时的本机同步状态。
+pub(crate) fn stopped_watcher(path: &str, enabled: bool) -> (Tone, &'static str) {
+    let daemon = daemon::is_running().unwrap_or(false);
+    let needs_permission = enabled && daemon && daemon::needs_permission(path);
+    stopped_watcher_with(enabled, daemon, needs_permission)
+}
+
+fn stopped_watcher_with(
+    enabled: bool,
+    daemon: bool,
+    needs_permission: bool,
+) -> (Tone, &'static str) {
+    match (enabled, daemon) {
+        (true, true) if needs_permission => (Tone::Bad, permission_text()),
+        (true, true) => (Tone::Busy, "启动中（未恢复请看日志）"),
+        (true, false) => (Tone::Bad, "服务未运行（gitsync start .）"),
+        (false, _) => (Tone::Off, "已停止（gitsync start .）"),
     }
 }
 

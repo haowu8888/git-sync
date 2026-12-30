@@ -9,13 +9,15 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::config::Config;
+use crate::daemon;
 use crate::folders::{Folder, Folders};
 use crate::git::Git;
-use crate::status::Status;
+use crate::status::{stopped_watcher, Status};
 use crate::text::error_text;
 use crate::trust::TrustList;
 use crate::ui::{self, Tone};
 use crate::update::VERSION;
+use crate::watch;
 
 /// 读取目录的状态失败；原因在 `detail` 中。
 pub const FAILED: &str = "出错";
@@ -59,7 +61,7 @@ pub struct LinkRow {
     pub state: StateText,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct StateText {
     pub tone: Tone,
     /// 结论，如“运行中”。
@@ -151,7 +153,26 @@ impl FolderRow {
             let state = StateText::new(Tone::Bad, "目录不存在");
             return Ok(Self::new(folder, state));
         }
-        let git = Git::new(&folder.path).remembering();
+        if folder.enabled
+            && daemon::is_running().unwrap_or(false)
+            && daemon::needs_permission(&folder.path)
+        {
+            let (tone, text) = stopped_watcher(&folder.path, true);
+            return Ok(Self::stopped(
+                folder,
+                StateText::new(tone, text),
+                String::new(),
+            ));
+        }
+        let git = Git::new(&folder.path);
+        // 同步未运行时不再扫描工作区和计算同步计划，避免已停止目录的状态随本地改动变化，
+        // 也不必在定时刷新时反复写入临时 git 对象。
+        if !watch::is_running(&git)? {
+            let (tone, text) = stopped_watcher(&folder.path, folder.enabled);
+            let branch = git.branch()?.unwrap_or_else(|| "游离".to_string());
+            return Ok(Self::stopped(folder, StateText::new(tone, text), branch));
+        }
+        let git = git.remembering();
         let config = Config::load(&git)?;
         let machine_id = config.machine_id_or_default()?;
         let status = Status::brief(&git, &machine_id, config)?;
@@ -166,5 +187,27 @@ impl FolderRow {
             machines: machines.collect(),
             ..Self::new(folder, StateText::new(tone, text))
         })
+    }
+
+    fn stopped(folder: &Folder, state: StateText, branch: String) -> Self {
+        let peer_state = if folder.enabled {
+            StateText::new(Tone::Off, "未运行（本机同步未运行）")
+        } else {
+            StateText::new(Tone::Off, "已停止（本机同步已停止）")
+        };
+        let machines = folder
+            .links
+            .iter()
+            .map(|link| LinkRow {
+                name: link.machine.clone(),
+                path: link.path.clone(),
+                state: peer_state.clone(),
+            })
+            .collect();
+        Self {
+            branch,
+            machines,
+            ..Self::new(folder, state)
+        }
     }
 }
