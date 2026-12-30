@@ -30,6 +30,15 @@ export interface Link {
   detail: string;
 }
 
+export interface LogContent {
+  path: string;
+  exists: boolean;
+  size: number;
+  updatedAt: number;
+  truncated: boolean;
+  content: string;
+}
+
 export interface Machine {
   name: string;
   ip: string;
@@ -129,9 +138,21 @@ export const GitSync = {
   openFolder(path: string): Promise<void> {
     return call("GitSync.OpenFolder", path);
   },
+  /** OpenLog 用系统默认程序打开日志文件；文件不存在时打开日志所在目录。 */
+  openLog(folderPath: string): Promise<void> {
+    return call("GitSync.OpenLog", folderPath);
+  },
+  /** OpenLogsDir 在访达或资源管理器中打开日志目录。 */
+  openLogsDir(): Promise<void> {
+    return call("GitSync.OpenLogsDir");
+  },
   /** Overview 检查 gitsync 是否可用，并返回全部同步目录。 */
   overview(): Promise<Overview> {
     return call("GitSync.Overview");
+  },
+  /** ReadLog 读取指定同步目录的日志尾部；folderPath 为空时读取后台服务主日志。 */
+  readLog(folderPath: string, lines: number): Promise<LogContent> {
+    return call("GitSync.ReadLog", folderPath, lines);
   },
   /**
    * Remove 停止并从同步列表中移除这些目录，同时通知关联的机器取消关联（不删除本地文件）。

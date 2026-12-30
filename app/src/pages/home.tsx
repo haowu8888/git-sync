@@ -1,10 +1,11 @@
 // 首页：在「仓库同步」与「文件传输」之间切换，管理已配对电脑的同步目录与点对点文件传输。
 
-import { BookOpenIcon, CircleAlertIcon, DownloadIcon, FolderGit2Icon, FolderIcon, PlayIcon, RefreshCwIcon, SendIcon, SettingsIcon, SquareIcon, Trash2Icon } from 'lucide-react'
+import { BookOpenIcon, CircleAlertIcon, DownloadIcon, FolderGit2Icon, FolderIcon, PlayIcon, RefreshCwIcon, ScrollTextIcon, SendIcon, SettingsIcon, SquareIcon, Trash2Icon } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 
 import { GuideSheet } from '@/components/guide-sheet'
+import { LogSheet } from '@/components/log-sheet'
 import { TransferPanel } from '@/components/transfer-panel'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
@@ -58,6 +59,8 @@ type HomeView = 'sync' | 'transfer'
 export function HomePage() {
   const [view, setView] = useState<HomeView>('sync')
   const [guideOpen, setGuideOpen] = useState(false)
+  const [logOpen, setLogOpen] = useState(false)
+  const [logTarget, setLogTarget] = useState('')
   const overview = useGitSyncStore(state => state.overview)
   const error = useGitSyncStore(state => state.error)
   const subscribe = useGitSyncStore(state => state.subscribe)
@@ -71,6 +74,11 @@ export function HomePage() {
   useEffect(() => subscribe(), [subscribe])
   useEffect(() => subscribeUpdates(), [subscribeUpdates])
   useEffect(() => subscribeTransfers(), [subscribeTransfers])
+
+  const openLog = (path = '') => {
+    setLogTarget(path)
+    setLogOpen(true)
+  }
 
   return (
     <div className="flex h-svh flex-col">
@@ -114,6 +122,22 @@ export function HomePage() {
                   <Button
                     type="button"
                     variant="ghost"
+                    aria-label="查看运行日志"
+                    onClick={() => openLog('')}
+                  />
+                )}
+              >
+                <ScrollTextIcon aria-hidden="true" />
+                <span className="max-md:hidden">日志</span>
+              </TooltipTrigger>
+              <TooltipPopup>查看后台服务与仓库日志</TooltipPopup>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger
+                render={(
+                  <Button
+                    type="button"
+                    variant="ghost"
                     aria-label="使用教程与命令"
                     onClick={() => setGuideOpen(true)}
                   />
@@ -144,16 +168,33 @@ export function HomePage() {
           </Alert>
         )}
         {overview
-          ? <Content overview={overview} view={view} onOpenGuide={() => setGuideOpen(true)} />
+          ? <Content overview={overview} view={view} onOpenGuide={() => setGuideOpen(true)} onOpenLog={openLog} />
           : !error && <Spinner aria-label="正在读取" className="m-auto text-muted-foreground" />}
       </main>
 
       <GuideSheet open={guideOpen} onOpenChange={setGuideOpen} overview={overview} />
+      <LogSheet
+        open={logOpen}
+        onOpenChange={setLogOpen}
+        target={logTarget}
+        onTargetChange={setLogTarget}
+        folders={overview?.folders ?? []}
+      />
     </div>
   )
 }
 
-function Content({ overview, view, onOpenGuide }: { overview: Overview, view: HomeView, onOpenGuide: () => void }) {
+function Content({
+  overview,
+  view,
+  onOpenGuide,
+  onOpenLog,
+}: {
+  overview: Overview
+  view: HomeView
+  onOpenGuide: () => void
+  onOpenLog: (path: string) => void
+}) {
   if (overview.install === 'missing') {
     return (
       <Notice icon={<DownloadIcon aria-hidden="true" />} title="没有找到 gitsync" onOpenGuide={onOpenGuide}>
@@ -183,7 +224,7 @@ function Content({ overview, view, onOpenGuide }: { overview: Overview, view: Ho
       </Notice>
     )
   }
-  return <MachineTabs groups={groupByMachine(overview)} />
+  return <MachineTabs groups={groupByMachine(overview)} onOpenLog={onOpenLog} />
 }
 
 function Notice({
@@ -247,7 +288,7 @@ function groupByMachine({ paired, folders }: Overview): Group[] {
     : groups
 }
 
-function MachineTabs({ groups }: { groups: Group[] }) {
+function MachineTabs({ groups, onOpenLog }: { groups: Group[], onOpenLog: (path: string) => void }) {
   const [selected, setSelected] = useState<string>()
   // 没有选择，或选中的机器取消了配对：第一个有目录的。
   const group = groups.find(({ name }) => name === selected) ?? groups.find(({ folders }) => folders.length > 0)!
@@ -289,7 +330,7 @@ function MachineTabs({ groups }: { groups: Group[] }) {
             </p>
           )}
           {folders.length > 0
-            ? <FolderTable folders={folders} machine={name} />
+            ? <FolderTable folders={folders} machine={name} onOpenLog={onOpenLog} />
             : (
                 <Empty>
                   <EmptyHeader>
@@ -332,7 +373,15 @@ function SwitchAll({ folders }: { folders: Folder[] }) {
 }
 
 /** `machine` 为空时是没有关联的目录，不显示对方一列。 */
-function FolderTable({ folders, machine }: { folders: Folder[], machine: string }) {
+function FolderTable({
+  folders,
+  machine,
+  onOpenLog,
+}: {
+  folders: Folder[]
+  machine: string
+  onOpenLog: (path: string) => void
+}) {
   return (
     <Table variant="card" className="table-fixed">
       <TableHeader>
@@ -341,21 +390,34 @@ function FolderTable({ folders, machine }: { folders: Folder[], machine: string 
           {machine && <TableHead className="w-2/5">对方目录</TableHead>}
           <TableHead className="w-28">本机状态</TableHead>
           <TableHead className="w-16 text-right">同步</TableHead>
-          <TableHead className="w-12 text-right">
-            <span className="sr-only">移除</span>
+          <TableHead className="w-20 text-right">
+            <span className="sr-only">操作</span>
           </TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
         {folders.map(folder => (
-          <FolderRow key={folder.id} folder={folder} peer={folder.machines.find(({ name }) => name === machine)} />
+          <FolderRow
+            key={folder.id}
+            folder={folder}
+            peer={folder.machines.find(({ name }) => name === machine)}
+            onOpenLog={onOpenLog}
+          />
         ))}
       </TableBody>
     </Table>
   )
 }
 
-function FolderRow({ folder, peer }: { folder: Folder, peer?: Link }) {
+function FolderRow({
+  folder,
+  peer,
+  onOpenLog,
+}: {
+  folder: Folder
+  peer?: Link
+  onOpenLog: (path: string) => void
+}) {
   const [confirmRemove, setConfirmRemove] = useState(false)
   const target = useGitSyncStore(state => state.switching[folder.id])
   const removing = useGitSyncStore(state => folder.id in state.removing)
@@ -434,24 +496,44 @@ function FolderRow({ folder, peer }: { folder: Folder, peer?: Link }) {
         />
       </TableCell>
       <TableCell className="text-right">
-        <Tooltip>
-          <TooltipTrigger
-            render={(
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-label={`移除 ${name}`}
-                disabled={busy}
-                className="text-muted-foreground hover:text-destructive"
-                onClick={() => setConfirmRemove(true)}
-              />
-            )}
-          >
-            <Trash2Icon aria-hidden="true" />
-          </TooltipTrigger>
-          <TooltipPopup>从同步列表移除</TooltipPopup>
-        </Tooltip>
+        <div className="inline-flex items-center justify-end gap-0.5">
+          <Tooltip>
+            <TooltipTrigger
+              render={(
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={`查看 ${name} 日志`}
+                  className="text-muted-foreground hover:text-foreground"
+                  onClick={() => onOpenLog(folder.path)}
+                />
+              )}
+            >
+              <ScrollTextIcon aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipPopup>查看同步日志</TooltipPopup>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger
+              render={(
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={`移除 ${name}`}
+                  disabled={busy}
+                  className="text-muted-foreground hover:text-destructive"
+                  onClick={() => setConfirmRemove(true)}
+                />
+              )}
+            >
+              <Trash2Icon aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipPopup>从同步列表移除</TooltipPopup>
+          </Tooltip>
+        </div>
 
         <AlertDialog open={confirmRemove} onOpenChange={setConfirmRemove}>
           <AlertDialogPopup>

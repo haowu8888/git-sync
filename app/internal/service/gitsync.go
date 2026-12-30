@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 
 	"github.com/egoist/mygo"
@@ -47,4 +48,37 @@ func (GitSync) Remove(ctx context.Context, ids []int) error {
 // OpenFolder 在访达或资源管理器中打开目录。
 func (GitSync) OpenFolder(path string) error {
 	return mygo.Shell.OpenPath(filepath.FromSlash(path)) // git 在 Windows 上也用 /
+}
+
+// ReadLog 读取指定同步目录的日志尾部；folderPath 为空时读取后台服务主日志。
+func (GitSync) ReadLog(folderPath string, lines int) (gitsync.LogContent, error) {
+	return gitsync.ReadLog(folderPath, lines)
+}
+
+// OpenLog 用系统默认程序打开日志文件；文件不存在时打开日志所在目录。
+func (GitSync) OpenLog(folderPath string) error {
+	path, err := gitsync.LogPath(folderPath)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); err == nil {
+		return mygo.Shell.OpenPath(path)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return mygo.Shell.OpenPath(dir)
+}
+
+// OpenLogsDir 在访达或资源管理器中打开日志目录。
+func (GitSync) OpenLogsDir() error {
+	dir, err := gitsync.LogsDir()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return mygo.Shell.OpenPath(dir)
 }
